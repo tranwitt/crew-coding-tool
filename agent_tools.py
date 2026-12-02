@@ -87,7 +87,7 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
                 if os.path.exists(temp_name):
                     os.unlink(temp_name)
             try:
-                record_edit(cfg, filename, backup, original_bytes, on_disk)
+                record_edit(cfg, filename, backup, original_bytes, on_disk, syntax_check=check or 'passed')
             except Exception:
                 # Never leave an untracked edit when journaling fails.
                 os.replace(backup, path)
@@ -132,7 +132,8 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
                     output.write(data)
                     output.flush()
                     os.fsync(output.fileno())
-                record_edit(cfg, filename, None, None, data, created_dirs=created_dirs)
+                record_edit(cfg, filename, None, None, data, created_dirs=created_dirs,
+                            syntax_check=check or 'passed')
             except Exception:
                 # Never leave an untracked file or directory behind.
                 if path.is_file() and path.read_bytes() == data:

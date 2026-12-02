@@ -186,22 +186,46 @@ _C_COMMENTS = re.compile(r'//[^\n]*|/\*.*?\*/', re.S)
 _C_STRINGS = re.compile(r'"(?:\\.|[^"\\\n])*"')
 _C_TYPE = re.compile(r'^(?:typedef\s+)?(class|struct|enum(?:\s+class)?|union|namespace)\s+([A-Za-z_]\w*)\s*(?:final\s*)?[:{]', re.M)
 _C_FUNCTION = re.compile(r'^(?!\s)(?!#)[^;{}()=\n]*?([A-Za-z_][\w:~]*)\s*\(', re.M)
+_C_TYPEDEF_NAME = re.compile(r'^\}\s*([A-Za-z_]\w*)\s*;', re.M)        # } Name;  closing a typedef
+_C_TYPEDEF_LINE = re.compile(r'^typedef\b[^\n]*\}\s*([A-Za-z_]\w*)\s*;', re.M)  # typedef struct {...} Name;
+_C_BLOCK_START = re.compile(r'^(?!\s)[^\n]*\{', re.M)
+_C_DEFINE = re.compile(r'^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(\()?([^\n]*)', re.M)
+_C_IFNDEF = re.compile(r'^[ \t]*#[ \t]*ifndef[ \t]+([A-Za-z_]\w*)', re.M)
+_C_CONSTANT = re.compile(r'^(?:(?:static|inline|extern)\s+)*(?:constexpr|const)\b[^;=(){}\n]*?\b([A-Za-z_]\w*)'
+                         r'\s*(?:\[[^\]\n]*\])?\s*(?:=|\{)', re.M)
 
 
 def _outline_python(text: str) -> list[str]:
+    """Top-level classes and functions, then UPPER_CASE module constants."""
     tree = ast.parse(text)
-    return [('class ' if isinstance(node, ast.ClassDef) else 'def ') + node.name
-            for node in tree.body
-            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))]
+    names = [('class ' if isinstance(node, ast.ClassDef) else 'def ') + node.name
+             for node in tree.body
+             if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))]
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        names += [t.id for t in targets if isinstance(t, ast.Name) and t.id.isupper() and len(t.id) > 1]
+    return names
 
 
 def _outline_c(text: str) -> list[str]:
-    """Top-level types and function definitions, by pattern; good enough for a listing."""
+    """Top-level types and functions, then macros and constants, by pattern.
+
+    Good enough for a listing: it tells the planner where a name lives, so a
+    request about "the emergency temperature limit" can find EMERGENCY_TEMP_C.
+    """
     clean = _C_STRINGS.sub('""', _C_COMMENTS.sub(' ', text))
     found = []
     for match in _C_TYPE.finditer(clean):
         kind = match.group(1).split()[0]
         found.append((match.start(), f'{kind} {match.group(2)}'))
+    for match in _C_TYPEDEF_NAME.finditer(clean):
+        opener = None
+        for opener in _C_BLOCK_START.finditer(clean, 0, match.start()):
+            pass
+        if opener is not None and opener.group(0).startswith('typedef'):
+            found.append((match.start(), f'typedef {match.group(1)}'))
+    for match in _C_TYPEDEF_LINE.finditer(clean):
+        found.append((match.start(1), f'typedef {match.group(1)}'))
     for match in _C_FUNCTION.finditer(clean):
         name = match.group(1)
         if name.split('::')[-1] in _C_KEYWORDS or name.isupper():
@@ -216,7 +240,17 @@ def _outline_c(text: str) -> list[str]:
         tail = re.sub(r'^(?:const|noexcept|override|final|volatile|&|&&|->\s*[\w:<>*& ]+|\s)*', '', tail)
         if tail.startswith('{') or (tail.startswith(':') and '{' in tail):
             found.append((match.start(), f'{name}()'))
-    return [name for _, name in sorted(found)]
+    # Constants come after the code, so a long list of them is what a capped listing drops.
+    guards = set(_C_IFNDEF.findall(clean))
+    constants = []
+    for match in _C_DEFINE.finditer(clean):
+        name, function_like, value = match.group(1), match.group(2), match.group(3).strip()
+        if not function_like and not value and name in guards:
+            continue  # an include guard
+        constants.append((match.start(), f'#define {name}' + ('()' if function_like else '')))
+    for match in _C_CONSTANT.finditer(clean):
+        constants.append((match.start(), f'const {match.group(1)}'))
+    return [name for _, name in sorted(found)] + [name for _, name in sorted(constants)]
 
 
 def outline(path, text: str) -> list[str]:

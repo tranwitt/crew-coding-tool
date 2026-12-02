@@ -9,6 +9,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     import crewai.tools  # noqa: F401
@@ -540,8 +541,36 @@ class CFlowTests(PipelineCase):
         retry = calls[-1].description
         self.assertIn('PREVIOUS ATTEMPT FAILED VALIDATION', retry)
         self.assertIn('motor.c does not compile after this edit', retry)
+        self.assertEqual(status['syntax_checks'], {'src/motor.c': 'passed'})
         undo_run(self.cfg, 'testrun')
         self.assertEqual(self.motor.read_text(), MOTOR_C)
+
+    def test_the_explanation_is_told_whether_the_syntax_was_checked(self):
+        def model(task):
+            if task.agent.name == 'planner':
+                return 'FILE: src/motor.c - lower the limit'
+            if task.agent.name == 'explainer':
+                self.assertIn('- src/motor.c: changed; syntax check before writing: NOT done '
+                              '(no compiler for c found', task.description)
+                self.assertIn('does not show that the change behaves correctly', task.description)
+                return '## Task overview\nok'
+            return MOTOR_BLOCK.format(limit=5500, end=';')
+
+        with mock.patch('languages.shutil.which', return_value=None):
+            status, _ = self.run_flow(model, {'planner': 'text', 'developer': 'text'}, explain=True)
+        self.assertEqual(status['report'], '## Task overview\nok')
+        self.assertTrue(status['syntax_checks']['src/motor.c'].startswith('unchecked: no compiler'))
+
+    def test_the_listing_names_the_macro_a_request_is_about(self):
+        self.motor.write_text('#define MOTOR_LIMIT 6000\n' + MOTOR_C)
+
+        def model(task):
+            if task.agent.name == 'planner':
+                self.assertIn('src/motor.c (6 lines): motor_speed(), #define MOTOR_LIMIT', task.description)
+                return 'FILE: src/motor.c'
+            return 'NO_CHANGES_NEEDED'
+
+        self.run_flow(model, {'planner': 'text', 'developer': 'text'})
 
     def test_a_new_c_file_is_created_from_a_c_block(self):
         def model(task):

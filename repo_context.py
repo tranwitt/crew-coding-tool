@@ -35,6 +35,7 @@ def source_text(path) -> str:
 
 OUTLINE_CHARS = 12000
 LISTED_FILES = 400
+NAMES_PER_FILE = 20  # OUTLINE_CHARS still bounds the whole listing.
 
 
 
@@ -101,7 +102,7 @@ def describe_repository(cfg, files):
             if count is not None:
                 entry += f' ({count} lines)'
             if names:
-                entry += ': ' + ', '.join(names[:12]) + (', ...' if len(names) > 12 else '')
+                entry += ': ' + ', '.join(names[:NAMES_PER_FILE]) + (', ...' if len(names) > NAMES_PER_FILE else '')
         used += len(entry) + 1
         lines.append(entry)
     if len(files) > LISTED_FILES:

@@ -110,7 +110,8 @@ tasks:
     expected_output: >-
       SEARCH/REPLACE blocks for the file (or a confirmed patch tool result). No narrative.
 
-  # {outcome} required. One host-verified line per file.
+  # {outcome} required. One host-verified line per file, with the result of the
+  #           syntax check (parser or compiler) the file passed before it was written.
   # {diff}    required. What was actually written, as a unified diff.
   # {tests}   The pytest results before and after the edits, or a note that tests were not run.
   # This stage always runs without tools: everything it needs is in the task.
@@ -127,6 +128,7 @@ tasks:
       {diff}
       </diff>
       Tests: {tests}
+      A passed syntax check shows the code parses or compiles; it does not show that the change behaves correctly.
       Say in plain language what changed and why, what was verified, and what is failed, incomplete or unverified. Use exactly these Markdown headings:
       ## Task overview
       ## Work completed

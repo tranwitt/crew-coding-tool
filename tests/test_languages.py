@@ -13,7 +13,7 @@ from agent_tools import make_tools
 from config import Config
 from edit_protocol import EditError, create_instructions, format_instructions, parse_edits, parse_new_file
 from repo_context import describe_repository, files_named_in, list_source_files
-from undo import ACTIVE_RUN
+from undo import ACTIVE_RUN, get_runs
 
 needs_cc = pytest.mark.skipif(not (shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')),
                               reason='no C compiler installed')
@@ -74,6 +74,10 @@ def project(tmp_path):
     ACTIVE_RUN.reset(token)
 
 
+def journal(cfg):
+    return next(run for run in get_runs(cfg) if run['run_id'] == 'test-run')['edits']
+
+
 def hide_compilers(monkeypatch):
     monkeypatch.setattr(languages.shutil, 'which', lambda name: None)
 
@@ -114,9 +118,27 @@ def test_the_listing_outlines_c_and_cpp(project):
     _, cfg, _ = project
     listing, symbols = describe_repository(cfg, list_source_files(cfg))
     assert symbols['src/motor.c'] == ['clamp()', 'motor_speed()']
-    assert symbols['src/motor.h'] == ['struct motor']
+    assert symbols['src/motor.h'] == ['struct motor', 'typedef motor_t']  # MOTOR_H is an include guard
     assert symbols['src/ctrl.cpp'] == ['namespace ctl', 'class Pid', 'first()']
     assert 'src/motor.c (11 lines): clamp(), motor_speed()' in listing
+
+
+def test_the_c_outline_lists_macros_and_constants_after_the_code():
+    text = ('#ifndef GREENHOUSE_H\n#define GREENHOUSE_H\n#define HISTORY_SIZE 5\n'
+            '#define EMERGENCY_TEMP_C 45.0f\n#define CLAMP(x, lo, hi) ((x) < (lo) ? (lo) : (x))\n'
+            'typedef enum {\n    MODE_AUTO,\n} SystemMode;\n'
+            'struct sample { int a; } g_sample;\n'
+            'static const float kMaxTemp = 50.0f;\n'
+            'void process_tick(void) {\n}\n#endif\n')
+    assert languages.outline('greenhouse.h', text) == [
+        'typedef SystemMode', 'struct sample', 'process_tick()',
+        '#define HISTORY_SIZE', '#define EMERGENCY_TEMP_C', '#define CLAMP()', 'const kMaxTemp']
+
+
+def test_cpp_constants_and_python_module_constants_are_listed():
+    assert languages.outline('a.hpp', 'namespace io {\nconstexpr int kPins[] = {1, 2};\n}\n') == ['namespace io', 'const kPins']
+    assert languages.outline('a.py', 'MAX_RETRIES = 3\nTIMEOUT: float = 1.5\nx = 1\n\ndef f():\n    pass\n') == [
+        'def f', 'MAX_RETRIES', 'TIMEOUT']
 
 
 def test_the_c_outline_skips_declarations_macros_and_comments():
@@ -130,11 +152,12 @@ def test_the_c_outline_skips_declarations_macros_and_comments():
 
 @needs_cc
 def test_a_valid_c_edit_is_written_without_a_note(project):
-    root, _, tools = project
+    root, cfg, tools = project
     result = json.loads(tools['patch_project_file'].run(
         filename='src/motor.c', old_text='0, 6000', new_text='0, 5500'))
     assert result['status'] == 'updated' and 'check' not in result
     assert '5500' in (root / 'src' / 'motor.c').read_text()
+    assert journal(cfg)[-1]['syntax_check'] == 'passed'
 
 
 @needs_cc
@@ -183,6 +206,7 @@ def test_without_a_compiler_the_edit_is_written_and_marked_unchecked(project, mo
         filename='src/motor.c', old_text='0, 6000', new_text='0, 5500'))
     assert result['status'] == 'updated'
     assert result['check'].startswith('unchecked: no compiler for c found')
+    assert journal(project[1])[-1]['syntax_check'] == result['check']
 
 
 def test_python_is_still_checked_by_its_parser(project, monkeypatch):
