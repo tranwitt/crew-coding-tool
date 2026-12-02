@@ -13,8 +13,8 @@
 # The other placeholders are listed above each stage. A placeholder marked
 # "required" must stay in the description; unknown placeholders are rejected.
 tasks:
-  # {listing}    required. Python files with their top-level definitions.
-  # {file_scope} "editable Python files" (edit run) or "Python files" (analysis run).
+  # {listing}    required. Source files with their top-level definitions.
+  # {file_scope} "editable source files" (edit run) or "source files" (analysis run).
   # {purpose}    "must be edited" or "must be read to answer the request".
   # {new_file_guidance} the new_file_guidance text below on edit runs that may
   #              create files; empty otherwise.
@@ -23,8 +23,9 @@ tasks:
   select:
     agent: planner
     new_file_guidance: >-
-      If the request needs a Python file that does not exist yet, add a line
-      "NEW: path/to/new_file.py - one sentence saying what it contains" for it.
+      If the request needs a source file that does not exist yet, add a line
+      "NEW: path/to/new_file.ext - one sentence saying what it contains" for it,
+      using the language and file endings of the files around it.
       Create a file only when the code does not belong in an existing one.
     tool_guidance:
       tools: You may use your read-only tools to inspect files before answering.
@@ -38,10 +39,10 @@ tasks:
       {listing}
       </files>
       Decide which of these existing files {purpose}. Answer with one line per file, most important first, in exactly this form:
-      FILE: path/to/file.py - one sentence saying why
+      FILE: path/to/file.ext - one sentence saying why
       {new_file_guidance}
       Then add essential interface constraints as short bullet points. Use only paths from the list. Limit to 600 words. Do not write code and do not edit.
-    expected_output: "FILE: lines naming existing Python files, then brief constraints."
+    expected_output: "FILE: lines naming existing source files, then brief constraints."
 
   # {filename}      required. The file to create; it does not exist yet.
   # {create_format} required. How to return the file so the host can write it.
@@ -72,7 +73,7 @@ tasks:
       Never claim a file was created. Do not run tests.
       {feedback}
     expected_output: >-
-      The complete new file in one python code block (or a confirmed create tool result). No narrative.
+      The complete new file in one code block (or a confirmed create tool result). No narrative.
 
   # {filename}     required. The one file this task may change.
   # {file_content} required. The current file, or a note that it is too large to show.
@@ -134,7 +135,7 @@ tasks:
       ## Outstanding issues
     expected_output: A factual Markdown explanation with the specified headings.
 
-  # {listing}       Python files with their top-level definitions.
+  # {listing}       Source files with their top-level definitions.
   # {file_contents} required. Contents of the selected files.
   # {omitted}       Selected files that could not be shown, or nothing.
   analyze:
@@ -146,7 +147,7 @@ tasks:
       Repository: {repo}
       Request: {request}
       This is a read-only analysis: do not edit files and do not propose that you did. {tool_guidance}
-      Python files in the repository:
+      Source files in the repository:
       <files>
       {listing}
       </files>

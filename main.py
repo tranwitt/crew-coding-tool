@@ -29,7 +29,7 @@ HELP_GUIDE = f"""CrewAI Code Agent - detailed help
 SETUP
   1. Create a Python 3.12 virtual environment and install requirements.txt.
   2. Copy .env.example to .env and configure both model endpoints.
-  3. Use --repo to select the LOCAL Python repository to inspect/edit.
+  3. Use --repo to select the LOCAL project (Python, C or C++) to inspect/edit.
 
 RUN TYPES
   Edit run (default)   select files -> create new files -> edit each file ->
@@ -67,7 +67,7 @@ MODEL INDEPENDENCE
 EXAMPLES
 {EXAMPLES}
 OPTIONS
-  --repo PATH         Target Python repository; required for runs and undo.
+  --repo PATH         Target project directory; required for runs and undo.
   -m, --message TEXT  The request; quote messages with spaces.
   --analyze           Read-only analysis run; see RUN TYPES.
   --allow-tests       Run pytest before and after edits (trusted repositories only).
@@ -103,14 +103,14 @@ FILES AND SAFETY
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description='Standalone CrewAI Python coding agent: analysis, editing, explanations, backups, and undo.',
+        description='Standalone CrewAI coding agent: analysis, editing, explanations, backups, and undo.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f'Examples:\n{EXAMPLES}  python main.py --help-guide\n\n'
                'Outputs: logs/*.log; backups/ contains undo data.\n'
                'Use --help-guide for setup, run types, model configuration, and all options.\n')
     add = parser.add_argument
     add('--help-guide', action='store_true', help='Show detailed setup and command guide, then exit (no repo required)')
-    add('--repo', help='Local Python project directory (required except for help and --check-models)')
+    add('--repo', help='Local project directory (required except for help and --check-models)')
     add('--message', '-m', help='Natural-language request')
     add('--analyze', action='store_true', help='Read-only run: analyse the repository and answer the request; never edits files')
     add('--undo', nargs='?', const='latest', metavar='RUN_ID', help='Undo most recent run (or specify its run ID); no LLM call')

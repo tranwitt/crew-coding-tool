@@ -16,7 +16,8 @@ A new file is returned as one fenced code block (``parse_new_file``).
 Matching is tolerant of trailing whitespace, line endings and uniform
 indentation shifts, but a match must always be unique. Nothing here writes
 files: path checks, syntax checks, backups and the undo journal stay in
-``patch_project_file``.
+``patch_project_file``. Python answers are parsed here as a first filter;
+other languages are checked by the patch tool only (see config/languages.yaml).
 """
 from __future__ import annotations
 
@@ -24,6 +25,8 @@ import ast
 import json
 import re
 from dataclasses import dataclass
+
+import languages
 
 NO_CHANGE_SENTINEL = 'NO_CHANGES_NEEDED'
 
@@ -48,7 +51,7 @@ def format_instructions(filename: str, empty: bool = False) -> str:
     if empty:
         return (
             f'{filename} is empty, so there is nothing to search for. Reply with the '
-            'complete content of the file in exactly one ```python code block. Write out '
+            f'complete content of the file in exactly one ```{languages.fence_tag(filename)} code block. Write out '
             'every line: no placeholders such as "..." or "rest of the code". Text outside '
             'the code block is ignored.\n'
             f'- If this file needs no change, reply with exactly {NO_CHANGE_SENTINEL}.'
@@ -74,7 +77,7 @@ def format_instructions(filename: str, empty: bool = False) -> str:
         f'- If this file needs no change, reply with exactly {NO_CHANGE_SENTINEL}.\n'
         'Also accepted: one JSON object {"patches":[{"filename":"' + filename + '",'
         '"old_text":"...","new_text":"..."}]}, or, for a short file, the complete '
-        'updated file in a single ```python block.'
+        f'updated file in a single ```{languages.fence_tag(filename)} block.'
     )
 
 
@@ -89,7 +92,7 @@ _PATH_LINE = re.compile(r'[\w./\\-]+\.\w+')
 _ELISION = re.compile(
     r'^\s*(?:#|//)?\s*\.\.\.\s*\(?\s*(?:the\s+)?'
     r'(?:rest|existing|remaining|unchanged|same|previous|other)\b'
-    r'|^\s*#\s*(?:rest of|existing|remaining)\b.*\b(?:unchanged|omitted|here|as before)\b',
+    r'|^\s*(?:#|//|/\*)\s*(?:rest of|existing|remaining)\b.*\b(?:unchanged|omitted|here|as before)\b',
     re.I)
 
 
@@ -222,18 +225,20 @@ def _fenced_blocks(raw: str):
 
 def _parse_whole_file(raw: str, filename: str, source: str):
     """Return an Edit, the string 'unchanged', or None when the format is absent."""
+    accepted = ('',) + languages.fences_for(filename)
     blocks = [(lang, body) for lang, body in _fenced_blocks(raw)
-              if lang in ('', 'python', 'py', 'python3') and body.strip()]
+              if lang in accepted and body.strip()]
     if len(blocks) != 1:
         return None
     language, body = blocks[0]
-    try:
-        ast.parse(body)
-    except SyntaxError as exc:
-        if not language:
-            return None
-        raise EditError(f'The code block is not valid Python ({exc.msg}, line {exc.lineno}). '
-                        'Use SEARCH/REPLACE blocks instead.') from exc
+    if languages.is_python(filename):
+        try:
+            ast.parse(body)
+        except SyntaxError as exc:
+            if not language:
+                return None
+            raise EditError(f'The code block is not valid Python ({exc.msg}, line {exc.lineno}). '
+                            'Use SEARCH/REPLACE blocks instead.') from exc
     original_lines = source.count('\n') + 1
     if original_lines > 10 and body.count('\n') + 1 < 0.6 * original_lines:
         raise EditError(
@@ -273,7 +278,7 @@ def parse_edits(raw, filename: str, source: str):
 def create_instructions(filename: str) -> str:
     """Prompt text describing how to return a new file."""
     return (
-        f'Reply with the complete content of {filename} in exactly one ```python code '
+        f'Reply with the complete content of {filename} in exactly one ```{languages.fence_tag(filename)} code '
         'block. Write out every line of the file: no placeholders such as "..." or '
         '"rest of the code". Text outside the code block is ignored.'
     )
@@ -282,16 +287,18 @@ def create_instructions(filename: str) -> str:
 def parse_new_file(raw, filename: str) -> str:
     """Return the content of a new file from a model answer, or raise EditError."""
     blocks = [(language, body) for language, body in _fenced_blocks(str(raw or '')) if body.strip()]
-    chosen = ([body for language, body in blocks if language in ('python', 'py', 'python3')]
+    fences, tag = languages.fences_for(filename), languages.fence_tag(filename)
+    chosen = ([body for language, body in blocks if language in fences]
               or [body for language, body in blocks if not language])
     if len(chosen) != 1:
-        raise EditError(f'Expected exactly one ```python code block with the complete content of '
+        raise EditError(f'Expected exactly one ```{tag} code block with the complete content of '
                         f'{filename}; found {len(chosen)}.')
     body = chosen[0]
-    try:
-        ast.parse(body)
-    except SyntaxError as exc:
-        raise EditError(f'The code block is not valid Python ({exc.msg}, line {exc.lineno}).') from exc
+    if languages.is_python(filename):
+        try:
+            ast.parse(body)
+        except SyntaxError as exc:
+            raise EditError(f'The code block is not valid Python ({exc.msg}, line {exc.lineno}).') from exc
     _check_elision(body, '', 'The code block')
     return body.rstrip('\n') + '\n'
 
