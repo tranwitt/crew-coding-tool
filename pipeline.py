@@ -1,4 +1,4 @@
-"""The one execution pipeline: select -> create/edit -> test/repair -> explain, or select -> analyse.
+"""The one execution pipeline: select -> create/edit -> write tests -> test/repair -> explain, or select -> analyse.
 
 Every model invocation happens inside Crew.kickoff(), but no stage depends on
 the model being able to call tools:
@@ -14,6 +14,8 @@ task_config). An edit only counts when it appears in the undo journal.
 import json
 import re
 
+import languages
+import test_runner
 from edit_protocol import (EditError, create_instructions, format_instructions, parse_edits,
                            parse_new_file, resolve_edit)
 from task_config import require_stages
@@ -153,9 +155,12 @@ def _created_context(cfg, created):
 # --------------------------------------------------------------------------
 
 def create_file(runner, tasks, cfg, request, filename, plan_context, created, *, create_tool,
-                edits_in_run, extra_attempts):
-    """Run create-stage attempts until the new file is written and journaled. Returns its report."""
-    stage = tasks['create']
+                edits_in_run, extra_attempts, stage_name='create', create_format=None, values=None):
+    """Run create-stage attempts until the new file is written and journaled. Returns its report.
+
+    The tests stage reuses this with its own prompt, format and extra ``values``.
+    """
+    stage = tasks[stage_name]
     file_start = len(edits_in_run())
     errors, attempts = [], []
     feedback = ''
@@ -165,7 +170,8 @@ def create_file(runner, tasks, cfg, request, filename, plan_context, created, *,
         description = stage.render(
             mode, repo=cfg.root, request=request, filename=filename,
             plan=plan_context or '(no plan available)', created_files=_created_context(cfg, created),
-            create_format=create_instructions(filename), feedback=feedback)
+            create_format=create_format or create_instructions(filename), feedback=feedback,
+            **(values or {}))
         before = len(edits_in_run())
         print(f'CREWAI STAGE: create {filename} attempt {number}/{len(modes)} ({mode}) via Crew.kickoff()', flush=True)
         raw, error = runner.ask(stage.agent, mode, description, stage.expected_output)
@@ -356,19 +362,29 @@ def explain_changes(runner, tasks, cfg, request, reports, edits, test_status):
 # Stage: test and repair
 # --------------------------------------------------------------------------
 
-def run_tests(pytest_tool):
-    """Run the project's tests/ through the tool. Returns (exit_code or None, summary text)."""
+def _pytest(pytest_tool):
     try:
         output = str(pytest_tool.run(test_path='tests'))
     except Exception as exc:
         return None, f'ERROR: {exc}'
     match = re.match(r'Exit code: (-?\d+)\n', output)
-    if not match:
+    return (int(match.group(1)) if match else None), output
+
+
+def run_tests(pytest_tool, cfg=None):
+    """Run the project's tests/: pytest through the tool, and C/C++ tests (see test_runner).
+
+    Returns (exit_code or None, summary text) with pytest's exit codes.
+    """
+    code, output = test_runner.combine(_pytest(pytest_tool),
+                                       test_runner.run_native_tests(cfg.root) if cfg is not None else None)
+    match = re.match(r'Exit code: (-?\d+|None)\n', output)
+    if not match or code is None:
         return None, output[:TEST_OUTPUT_CHARS]
     body = output[match.end():]
     if len(body) > TEST_OUTPUT_CHARS:  # Failure summaries are at the end of pytest output.
         body = '...\n' + body[-TEST_OUTPUT_CHARS:]
-    return int(match.group(1)), match.group(0) + body
+    return code, f'Exit code: {code}\n' + body
 
 
 def files_written(edits):
@@ -377,15 +393,16 @@ def files_written(edits):
 
 
 def repair_after_tests(runner, tasks, cfg, request, plan_context, test_output, *, patch_tool,
-                       edits_in_run, max_files, max_inline_chars, extra_attempts):
+                       edits_in_run, max_files, max_inline_chars, extra_attempts, exclude=()):
     """Offer each file this run wrote the failing test output. Returns the per-file reports.
 
     Only files the run itself changed or created are candidates, so a repair
-    cannot rewrite unrelated code or tests the run never touched.
+    cannot rewrite unrelated code or tests the run never touched. ``exclude``
+    holds the tests the run generated: a repair fixes the code, not its tests.
     """
-    written = files_written(edits_in_run())
-    feedback = ('TESTS FAILED after the changes of this run. End of the pytest output:\n'
-                f'<pytest>\n{test_output}\n</pytest>\n'
+    written = [name for name in files_written(edits_in_run()) if name not in exclude]
+    feedback = ('TESTS FAILED after the changes of this run. End of the test output:\n'
+                f'<tests>\n{test_output}\n</tests>\n'
                 'The file content above is CURRENT and includes the changes of this run. Return '
                 'the edits to THIS file that fix the failures, or NO_CHANGES_NEEDED if this file '
                 'is not the cause. Do not weaken or delete tests to make them pass.')
@@ -397,24 +414,86 @@ def repair_after_tests(runner, tasks, cfg, request, plan_context, test_output, *
 
 
 # --------------------------------------------------------------------------
+# Stage: write a unit test for the run's changes
+# --------------------------------------------------------------------------
+
+def _verdict(code):
+    return {0: 'passed', 1: 'failed', 2: 'failed (did not build or import)', 5: 'no tests ran'}.get(code, 'not run')
+
+
+def write_tests_stage(runner, tasks, cfg, request, plan_context, *, create_tool, edits_in_run,
+                max_inline_chars, extra_attempts):
+    """Write one test for the first changed source file whose language has tests.
+
+    The test is created through the journaled create tool, then run on a copy
+    of the project as it was before the run: a test that passes there does
+    not detect the change. Returns a list of result dicts (empty if nothing to test).
+    """
+    edits = edits_in_run()
+    written = [name for name in files_written(edits)
+               if not (name.startswith('tests/') and languages.for_path(name) is not None)]
+    target = next((name for name in written if test_runner.test_path_for(name, lambda _: False)), None)
+    if target is None:
+        print('CREWAI TESTS: no changed file in a language with tests; none written', flush=True)
+        return []
+    filename = test_runner.test_path_for(target, lambda name: (cfg.root / name).exists())
+    language = languages.for_path(filename)
+    sources = [name for name in written if languages.for_path(name) is language]
+    shown, budget = [], max_inline_chars
+    for name in sources:
+        try:
+            text = source_text(cfg.file(name))
+        except (ValueError, OSError, UnicodeError):
+            continue
+        if len(text) > budget:
+            shown.append(f'{name} (too large to show)')
+            continue
+        budget -= len(text)
+        shown.append(f'<file path="{name}">\n{text}\n</file>')
+    report = create_file(
+        runner, tasks, cfg, request, filename, plan_context, [], create_tool=create_tool,
+        edits_in_run=edits_in_run, extra_attempts=extra_attempts, stage_name='tests',
+        create_format=test_runner.test_instructions(filename, sources) + '\n' + create_instructions(filename),
+        values={'sources': '\n'.join(shown) or '(not available)',
+                'diff': run_diffs(cfg, edits)[:max_inline_chars] or '(no diff)'})
+    result = {'file': filename, 'tests': target, 'created': report['complete'],
+              'before': 'not run', 'after': 'not run', 'errors': report['errors']}
+    if report['complete']:
+        try:
+            with test_runner.original_project(cfg, edits_in_run(), keep={filename}) as copy:
+                code, output = test_runner.run_test_file(copy, filename)
+        except OSError as exc:
+            code, output = None, f'ERROR: copying the project failed: {exc}'
+        result['before'] = _verdict(code)
+        print(f'CREWAI TESTS {filename} on the code before this run: {result["before"]}\n{output}', flush=True)
+        if code == 0:
+            print(f'CREWAI TESTS WARNING: {filename} passes on the unchanged code, so it does not '
+                  'detect the requested change.', flush=True)
+    return [result]
+
+
+# --------------------------------------------------------------------------
 # Pipelines
 # --------------------------------------------------------------------------
 
 def run_edit_pipeline(*, cfg, request, runner, tasks, patch_tool, edits_in_run, max_files,
                       create_tool=None, pytest_tool=None, allow_tests=False,
-                      max_inline_chars=60000, extra_attempts=0, explain=True, repair_rounds=1):
-    """Select files, create and edit them, test and repair, explain. Returns the status dict."""
-    require_stages(tasks, ('select', 'edit'))
+                      max_inline_chars=60000, extra_attempts=0, explain=True, repair_rounds=1,
+                      write_tests=False):
+    """Select files, create and edit them, write a test, test and repair, explain. Returns the status dict."""
+    require_stages(tasks, ('select', 'edit') + (('tests',) if write_tests else ()))
     testing = allow_tests and pytest_tool is not None
+    if write_tests and not (testing and create_tool is not None):
+        raise ValueError('Writing tests needs test execution (--allow-tests) and file creation')
     if create_tool is None:
         tasks = {name: stage for name, stage in tasks.items() if name != 'create'}
     status = {'mode': 'edit', 'selected_files': [], 'new_files': [], 'selection_source': None,
               'completed_files': [], 'created_files': [], 'incomplete_files': [],
               'unchanged_files': [], 'reports': [], 'repairs': [],
               'tests': 'not run (--allow-tests disabled)', 'tests_passed': None,
-              'tests_passed_before': None, 'report': None}
+              'tests_passed_before': None, 'generated_tests': [], 'report': None}
     if testing:
-        code, _ = run_tests(pytest_tool)
+        code, _ = run_tests(pytest_tool, cfg)
         status['tests_passed_before'] = None if code is None or code == 5 else code == 0
         print(f'TEST BASELINE: exit code {code}', flush=True)
 
@@ -439,8 +518,15 @@ def run_edit_pipeline(*, cfg, request, runner, tasks, patch_tool, edits_in_run, 
                'unchanged_files' if report['unchanged'] else 'incomplete_files')
         status[key].append(filename)
 
+    if write_tests and edits_in_run():
+        print('CREWAI STAGE: write tests', flush=True)
+        status['generated_tests'] = write_tests_stage(
+            runner, tasks, cfg, request, plan_context, create_tool=create_tool,
+            max_inline_chars=max_inline_chars, **common)
+    generated = {t['file'] for t in status['generated_tests'] if t['created']}
+
     if testing and edits_in_run():
-        code, output = run_tests(pytest_tool)
+        code, output = run_tests(pytest_tool, cfg)
         print('TEST VERIFICATION: ' + output, flush=True)
         for number in range(1, repair_rounds + 1):
             if code not in (1, 2):  # 1: failing tests; 2: collection or import errors.
@@ -449,10 +535,10 @@ def run_edit_pipeline(*, cfg, request, runner, tasks, patch_tool, edits_in_run, 
             before = len(edits_in_run())
             reports = repair_after_tests(
                 runner, tasks, cfg, request, plan_context, output, patch_tool=patch_tool,
-                max_files=max_files, max_inline_chars=max_inline_chars, **common)
+                max_files=max_files, max_inline_chars=max_inline_chars, exclude=generated, **common)
             changed = len(edits_in_run()) - before
             if changed:
-                code, output = run_tests(pytest_tool)
+                code, output = run_tests(pytest_tool, cfg)
                 print('TEST VERIFICATION: ' + output, flush=True)
             status['repairs'].append({'round': number, 'journaled_operations': changed,
                                       'tests_exit_code': code, 'reports': reports})
@@ -460,6 +546,9 @@ def run_edit_pipeline(*, cfg, request, runner, tasks, patch_tool, edits_in_run, 
                 break
         status['tests'] = output
         status['tests_passed'] = None if code is None or code == 5 else code == 0
+        for test in status['generated_tests']:
+            if test['created']:
+                test['after'] = _verdict(test_runner.run_test_file(cfg.root, test['file'])[0])
     elif testing:
         status['tests'] = 'not run (nothing was changed)'
 
@@ -468,7 +557,12 @@ def run_edit_pipeline(*, cfg, request, runner, tasks, patch_tool, edits_in_run, 
         before_text = {True: 'passed', False: 'FAILED', None: 'not available'}[status['tests_passed_before']]
         tests_text = status['tests'] + (
             f'\nBefore this run the same tests: {before_text}.' if testing else '') + (
-            f'\nRepair rounds after failing tests: {len(status["repairs"])}.' if status['repairs'] else '')
+            f'\nRepair rounds after failing tests: {len(status["repairs"])}.' if status['repairs'] else '') + ''.join(
+            f'\nTest written by this run, {t["file"]}: ' + (
+                f'on the code before this run {t["before"]}; on the changed code {t["after"]}.'
+                + (' It passed before the change, so it does NOT show that the change works.'
+                   if t['before'] == 'passed' else '') if t['created'] else 'could not be written.')
+            for t in status['generated_tests'])
         status['report'] = explain_changes(runner, tasks, cfg, request, status['reports'],
                                            edits_in_run(), tests_text)
     status.update(tool_modes=runner.tool_modes, usage=runner.usage)

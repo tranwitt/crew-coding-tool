@@ -29,6 +29,7 @@ class Language:
     fences: tuple[str, ...]
     checks: tuple[tuple[str, ...], ...] | str  # 'python', or commands to try
     outline: str
+    test: tuple[str, ...] | str | None = None  # 'pytest', a build command, or None
 
 
 def _load(path: Path) -> dict[str, Language]:
@@ -57,7 +58,14 @@ def _load(path: Path) -> dict[str, Language]:
         if outline not in OUTLINES:
             raise ValueError(f'{path.name}: {name}.outline must be one of {", ".join(OUTLINES)}')
         fences = tuple(str(f).lower() for f in entry.get('fences') or ())
-        languages[str(name)] = Language(str(name), extensions, fences, checks, outline)
+        test = entry.get('test')
+        if isinstance(test, list) and test and all(isinstance(part, str) for part in test):
+            if not any('{source}' in part for part in test) or not any('{binary}' in part for part in test):
+                raise ValueError(f'{path.name}: {name}.test must contain {{source}} and {{binary}}')
+            test = tuple(test)
+        elif test not in (None, 'pytest'):
+            raise ValueError(f'{path.name}: {name}.test must be "pytest" or a build command')
+        languages[str(name)] = Language(str(name), extensions, fences, checks, outline, test)
     if not languages:
         raise ValueError(f'{path.name}: no languages configured')
     return languages

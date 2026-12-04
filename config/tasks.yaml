@@ -4,6 +4,7 @@
 #   select   choose the files a run works on          (every run)
 #   create   write one new file                       (edit runs; remove the stage to forbid new files)
 #   edit     change one file                          (edit runs)
+#   tests    write one unit test for the run's changes  (edit runs with --write-tests)
 #   explain  describe what an edit run did            (edit runs; remove the stage to skip it)
 #   analyze  answer the request without editing       (--analyze runs)
 #
@@ -79,7 +80,7 @@ tasks:
   # {file_content} required. The current file, or a note that it is too large to show.
   # {edit_format}  required. How to write edits so the host can apply them.
   # {feedback}     required. Empty on the first attempt; the validation error on a retry.
-  #                After failing tests, the pytest output of a repair round.
+  #                After failing tests, the test output of a repair round.
   # {plan}         The select stage's answer, shortened.
   # {created_files} Files created earlier in this run, so imports and names match.
   edit:
@@ -110,10 +111,46 @@ tasks:
     expected_output: >-
       SEARCH/REPLACE blocks for the file (or a confirmed patch tool result). No narrative.
 
+  # {filename}      required. The test file to write (tests/test_<source>.<ext>).
+  # {create_format} required. How to write a test for this language, and how to return it.
+  # {feedback}      required. Empty on the first attempt; the validation error on a retry.
+  # {sources}       The current content of the source files the run changed, in this language.
+  # {diff}          What the run changed, as a unified diff.
+  # {plan}          The select stage's answer, shortened.
+  # After this stage the host runs the test on a copy of the project as it was
+  # before the run (it should fail there) and on the changed project (it should pass).
+  tests:
+    agent: developer
+    tool_guidance:
+      tools: >-
+        You may call create_project_file(filename, content) directly. Unless that
+        tool confirms "status": "created", your final answer must contain the
+        file in the format below; the host application writes it.
+      text: >-
+        You have NO tools in this task. Do not attempt tool calls and ignore any
+        instruction to call one: the host application writes the file you return.
+    description: |-
+      Repository: {repo}
+      User request: {request}
+      This run changed the code as follows:
+      <diff>
+      {diff}
+      </diff>
+      Current content of the changed files:
+      {sources}
+      Write the unit test file {filename}. It does not exist yet. {tool_guidance}
+      Test the behaviour the USER REQUEST asks for, as the request states it, not whatever the code happens to do. At least one test must fail on the code as it was before this diff, and all must pass on the code above. Cover the boundary cases the request implies. Keep tests fast and deterministic.
+      {create_format}
+      Never claim a file was created. Do not run tests.
+      {feedback}
+    expected_output: >-
+      The complete test file in one code block (or a confirmed create tool result). No narrative.
+
   # {outcome} required. One host-verified line per file, with the result of the
   #           syntax check (parser or compiler) the file passed before it was written.
   # {diff}    required. What was actually written, as a unified diff.
-  # {tests}   The pytest results before and after the edits, or a note that tests were not run.
+  # {tests}   Test results before and after the edits (pytest and C/C++ tests), the
+  #           generated test's results, or a note that tests were not run.
   # This stage always runs without tools: everything it needs is in the task.
   explain:
     agent: explainer
