@@ -18,7 +18,7 @@ from edit_protocol import (EditError, create_instructions, format_instructions, 
                            parse_new_file, resolve_edit)
 from task_config import require_stages
 from repo_context import (source_text, describe_repository, files_matching_request, files_named_in,
-                          list_python_files, new_files_named_in, run_diffs)
+                          list_source_files, new_files_named_in, run_diffs)
 
 PLAN_CONTEXT_CHARS = 4000
 CREATED_CONTEXT_CHARS = 12000
@@ -94,14 +94,14 @@ def select_files(runner, tasks, cfg, request, limit, *, for_edit):
     """
     stage = tasks['select']
     may_create = for_edit and 'create' in tasks
-    files = list_python_files(cfg, for_edit=for_edit)
+    files = list_source_files(cfg, for_edit=for_edit)
     listing, symbols = describe_repository(cfg, files)
     plan, selected, new_files, source = '', [], [], stage.agent
     for mode in runner.modes_to_try(stage.agent):
         print(f'CREWAI STAGE: select files ({mode}) via Crew.kickoff()', flush=True)
         plan, error = runner.ask(stage.agent, mode, stage.render(
             mode, repo=cfg.root, request=request, listing=listing,
-            file_scope='editable Python files' if for_edit else 'Python files',
+            file_scope='editable source files' if for_edit else 'source files',
             purpose='must be edited' if for_edit else 'must be read to answer the request',
             new_file_guidance=stage.new_file_guidance if may_create else ''),
             stage.expected_output)
@@ -314,11 +314,22 @@ def edit_file(runner, tasks, cfg, request, filename, plan_context, created=(), *
 # Stage: explain
 # --------------------------------------------------------------------------
 
+def syntax_checks(edits):
+    """Per file, what the write tools' syntax checks found: 'passed' or the first 'unchecked: ...'."""
+    found = {}
+    for edit in edits:
+        check = edit.get('syntax_check')
+        if check and (found.get(edit['file']) in (None, 'passed')):
+            found[edit['file']] = check
+    return found
+
+
 def explain_changes(runner, tasks, cfg, request, reports, edits, test_status):
     """Have the explain stage describe the run from host-verified evidence. Returns text or None."""
     stage = tasks.get('explain')
     if stage is None:
         return None
+    checks = syntax_checks(edits)
     outcome = '\n'.join(
         f'- {r["file"]}: '
         + ('created' if r.get('created') else
@@ -327,6 +338,9 @@ def explain_changes(runner, tasks, cfg, request, reports, edits, test_status):
            'changed, but a later edit failed' if r['verified'] else
            'NOT created' if 'created' in r else 'NOT changed')
         + (f' (last error: {r["errors"][-1][:300]})' if r['errors'] and not r['complete'] and not r['unchanged'] else '')
+        + ('; syntax check before writing: passed' if checks.get(r['file']) == 'passed' else
+           f'; syntax check before writing: NOT done ({checks[r["file"]].removeprefix("unchecked: ")})'
+           if r['file'] in checks else '')
         for r in reports) or '- no file was selected'
     print('CREWAI STAGE: explain (text) via Crew.kickoff()', flush=True)
     raw, error = runner.ask(stage.agent, 'text', stage.render(
@@ -407,7 +421,7 @@ def run_edit_pipeline(*, cfg, request, runner, tasks, patch_tool, edits_in_run, 
     selected, new_files, plan, source, _ = select_files(runner, tasks, cfg, request, max_files, for_edit=True)
     status.update(selected_files=selected, new_files=new_files, selection_source=source)
     if not selected and not new_files:
-        status['error'] = 'No Python file to edit or create could be identified for the request'
+        status['error'] = 'No source file to edit or create could be identified for the request'
     plan_context = plan.strip()[:PLAN_CONTEXT_CHARS]
     common = dict(edits_in_run=edits_in_run, extra_attempts=extra_attempts)
 
@@ -449,6 +463,7 @@ def run_edit_pipeline(*, cfg, request, runner, tasks, patch_tool, edits_in_run, 
     elif testing:
         status['tests'] = 'not run (nothing was changed)'
 
+    status['syntax_checks'] = syntax_checks(edits_in_run())
     if explain and (selected or new_files):
         before_text = {True: 'passed', False: 'FAILED', None: 'not available'}[status['tests_passed_before']]
         tests_text = status['tests'] + (

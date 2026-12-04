@@ -1,6 +1,7 @@
 # Standalone CrewAI Python Code Agent
 
-Point a CrewAI crew at a local Python project and give it a request. The crew
+Point a CrewAI crew at a local Python, C or C++ project and give it a request
+(see [Languages](#languages) to add more). The crew
 analyses the code and either edits it or answers a question about it. No Git is
 required: every edit is backed up, journaled and undoable, and every run writes a
 plain-text log.
@@ -91,7 +92,7 @@ python main.py --repo "$HOME/projects/sample" --analyze --message "Explain how c
 
 The stages:
 
-1. **Select files.** The host lists the Python files with their top-level
+1. **Select files.** The host lists the source files with their top-level
    definitions and the planner names the relevant ones (`FILE:` lines) and, on
    edit runs, files that need to be created (`NEW:` lines). If it names nothing
    usable, paths written in the request are used, then a keyword match on file
@@ -181,16 +182,42 @@ undefined agent is rejected before any model is called.
 
 ## Scope and safety
 
-- Only `.py` files are read, edited or created. Nothing is ever deleted or
-  overwritten wholesale; a new file cannot replace an existing one.
+- Only files of a configured language (`config/languages.yaml`) are read,
+  edited or created. Nothing is ever deleted or overwritten wholesale; a new
+  file cannot replace an existing one.
 - `--allowed-paths` limits editing and file creation to the listed files or directories;
   `--read-only-paths` can be read but never edited.
 - Symlink escapes, protected directories, secrets files and binary files are
-  rejected. Every patch and every new file is syntax-checked before it is written.
+  rejected. Every patch and every new file is syntax-checked before it is
+  written (see [Languages](#languages) for C and C++).
 - Running tests executes project code: use `--allow-tests` only for trusted
   projects or in a sandbox.
 - A journaled change proves that something was written, not that it is correct.
   Passing tests only prove what your tests cover. Review the diff.
+
+## Languages
+
+`config/languages.yaml` lists the languages the tool may read and edit: their
+file endings, the code-fence tags a model may use, how an edit is checked, and
+how the planner's listing outlines a file. Python, C (`.c`, `.h`) and C++
+(`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`) are configured.
+
+- **Python** edits are checked with Python's parser, as before.
+- **C and C++** edits are checked with the compiler on `PATH`
+  (`cc`/`gcc`/`clang`, `c++`/`g++`/`clang++`) using `-fsyntax-only`; nothing is
+  built or linked. The file's own directory and the project root are on the
+  include path.
+- An edit is refused only when it breaks a file that compiled before, or when a
+  new file does not compile. If there is no compiler, or the file needs headers
+  this machine does not have (a cross-compiled target, say), the edit is written
+  and the tool result carries `"check": "unchecked: <reason>"`; the run log
+  shows it too. Review those diffs with extra care.
+- The listing shows top-level functions and `struct`/`class`/`enum`/`union`
+  names for C and C++, found by pattern rather than by a parser.
+- `--allow-tests` still runs pytest only.
+
+To add a language, add an entry; nothing else needs to change unless it needs
+its own outline style.
 
 ## Logs and backups
 
@@ -232,6 +259,7 @@ printed after each edit run.
 | `models.py` | Model settings from `.env`; `--check-models` |
 | `agent_tools.py` | Read, preview, patch, create and pytest tools |
 | `config.py` | Path rules for the target repository |
+| `languages.py` | Languages from `config/languages.yaml`: syntax checks and outlines |
 | `undo.py` | Edit journal and undo |
 | `run_log.py` | Console capture and log files |
 
