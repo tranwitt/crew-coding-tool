@@ -1,8 +1,11 @@
 # Standalone CrewAI Python Code Agent
 
-Edit an existing local Python project using CrewAI. No Git required. The agent saves a backup before each edit and supports safe local undo and Markdown and HTML logs for each run. Agents and tasks are defined in YAML. A read-only reasoning planner prepares a change plan, the coding agent edits files, and a read-only reasoning explainer summarizes the results.
+Point a CrewAI crew at a local Python project and give it a request. The crew
+analyses the code and either edits it or answers a question about it. No Git is
+required: every edit is backed up, journaled and undoable, and every run writes a
+plain-text log.
 
-## Linux setup
+## Setup (Linux)
 
 Use Python 3.12:
 
@@ -13,7 +16,7 @@ python -m pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Edit `.env` to set two independent configurations:
+Edit `.env` to configure two independent models:
 
 ```dotenv
 REASONING_LLM_BASE_URL=https://api.openai.com/v1
@@ -25,107 +28,217 @@ CODING_LLM_API_KEY=your-coding-key
 CODING_LLM_MODEL=openai/gpt-4o
 ```
 
-The reasoning model runs the read-only **planner** and **explainer** agents. The coding model runs the **developer** agent, which can edit files and run tests. Each model can use a different provider, endpoint, key, or model identifier. The older `LLM_*` variables are accepted as fallbacks. `--model` overrides only the coding model. Both models must support the tool calls required by their agents.
+The reasoning model runs the **planner** and **explainer** agents; the coding
+model runs the **developer** agent. Each can use a different provider, endpoint,
+key or model identifier. The older `LLM_*` variables are accepted as fallbacks,
+and `--model` overrides the coding model only. Neither model needs to support
+tool calls.
 
-## CLI help and explanations
+Optional per model (`REASONING_` or `CODING_` prefix):
 
-Show a quick description of every option, with examples:
+- `*_LLM_CONTEXT_WINDOW`: positive integer, passed to CrewAI's `context_window_size`.
+- `*_LLM_EXTRA_BODY`: JSON object forwarded as provider-specific `extra_body`.
+- `*_LLM_TEMPERATURE`: sampling temperature. A low value (for example `0.1`)
+  helps models copy code exactly. Leave unset for models that reject it.
+
+- `*_LLM_REASONING_EFFORT`: reasoning effort for models that support it (for
+  example `low`, `medium`, `high`).
+
+No token or output limit is imposed by this tool.
+
+### Chat Completions or Responses API
+
+OpenAI serves models through two APIs, and some newer models are only available
+on the Responses API. `REASONING_LLM_API` and `CODING_LLM_API` choose per model:
+
+| Value | Behaviour |
+| --- | --- |
+| `auto` (default) | Each OpenAI model gets one minimal request per run on Chat Completions. If OpenAI answers that the model is not served there, the run uses the Responses API. Any other failure keeps Chat Completions and is reported by the run itself. |
+| `completions` | Always Chat Completions; no check. |
+| `responses` | Always the Responses API; no check. |
+
+Only models that CrewAI routes to its OpenAI provider (`openai/...` or no
+prefix) are checked or switched; every other provider uses Chat Completions. The
+API in use is printed at start-up and recorded in the log header.
+
+`*_LLM_STORE=false` asks OpenAI not to store the responses (Responses API only;
+unset leaves OpenAI's default, which stores them).
+
+## Run types
+
+There is one pipeline with two run types.
+
+**Edit run** (default): select files → create new files → edit each file → run
+tests and repair → explain.
 
 ```bash
-python main.py --help
+python main.py --repo "$HOME/projects/sample" --allow-tests --message "Improve error handling in the loader"
 ```
 
-Show the extended guide (no `--repo` or API keys needed):
+**Analysis run** (`--analyze`): select files → answer the request. It never
+writes to the repository; the patch and create tools are withheld from every agent.
 
 ```bash
-python main.py --help-guide
+python main.py --repo "$HOME/projects/sample" --analyze --message "Explain how configuration is loaded"
 ```
 
-The detailed guide explains setup, separate reasoning/coding model variables, the agent workflow, logs, backups, undo, tests, and command examples.
+| Exit code | Edit run | Analysis run |
+| --- | --- | --- |
+| 0 | at least one change was written and journaled | a report was produced |
+| 1 | the run crashed | no report was produced, or the run crashed |
+| 2 | nothing was changed | (not used) |
+| 3 | changes were written, but pytest fails afterwards (`--allow-tests`) | (not used) |
 
-## Run
+The stages:
+
+1. **Select files.** The host lists the Python files with their top-level
+   definitions and the planner names the relevant ones (`FILE:` lines) and, on
+   edit runs, files that need to be created (`NEW:` lines). If it names nothing
+   usable, paths written in the request are used, then a keyword match on file
+   and symbol names. Existing paths are never invented.
+2. **Create** (edit runs). One developer task per new file. The file is
+   syntax-checked, written and journaled; it must not exist yet and must pass the
+   same path rules as an edit.
+3. **Edit** (edit runs). One developer task per file, with the current file
+   content, the plan and the files created earlier in the run. New and edited
+   files together are limited by `--max-edit-files` (default 6).
+4. **Test and repair** (edit runs with `--allow-tests`). pytest runs on `tests/`
+   before the edits and again after them. If it fails afterwards, each file the
+   run changed or created gets a task with the end of the pytest output, and
+   pytest runs again. `--repair-rounds N` sets the number of rounds (default 1,
+   `0` disables). Files the run did not touch are never repaired.
+5. **Explain / analyse.** The explainer describes an edit run from the
+   host-computed diff, per-file outcome and test results, or answers an analysis
+   request from the selected files. `--no-explain` skips this stage for edit runs.
+
+A change counts only when it is in the undo journal.
+
+## Model-independent editing
+
+Every model call goes through `Crew.kickoff()`, but nothing depends on the model
+calling tools:
+
+- **Context without tool calls.** File listings and file contents are embedded in
+  the task by the host.
+- **Edits as plain text.** The developer answers with SEARCH/REPLACE blocks. A
+  JSON `patches` object or, for a short file, the complete file in one code block
+  are also accepted; surrounding prose is ignored. Each edit is located in the
+  current file (tolerating trailing whitespace, line endings and a uniform
+  indentation shift, but never an ambiguous match) and applied through
+  `patch_project_file`.
+- **Tools only where they work.** `--tool-mode auto` (default) runs one small
+  CrewAI task per model to see whether it really invokes a tool. `text` never
+  relies on tool calls and skips the probe; `tools` skips the probe and offers
+  tools first. A stage that fails with tools is repeated without them.
+- **Specific retries.** A rejected answer is retried with the exact validation
+  error and the current file; edits already applied are recognised and skipped.
+  `--edit-retries N` adds attempts per file.
+
+`--max-inline-chars N` (default 60000) is the largest file embedded in a task;
+lower it for small context windows. A larger file can only be edited by a model
+with working tools.
+
+Check both models, including tool calling, without touching a repository (this
+makes a few small paid requests):
 
 ```bash
-python main.py --repo "$HOME/projects/sample-python-project" --message "Explain the code structure; do not edit files"
-python main.py --repo "$HOME/projects/sample-python-project" --allow-tests --message "Improve error handling and run pytest"
+python main.py --check-models
 ```
 
-## Configure agents and tasks
+## Configure agents and prompts
 
-- `config/agents.yaml`: roles, goals, backstories, tool permissions, and iteration limits.
-- `config/tasks.yaml`: task descriptions, assigned agent names, and expected outputs. Tasks execute in YAML order; previous task context is passed to later tasks by default.
-- Task descriptions support `{repo}`, `{request}`, and `{test_instruction}` placeholders.
-- Available tool names: `list_python_files`, `read_python_file`, `preview_python_patch`, `patch_python_file`, `run_pytest`.
+`config/agents.yaml` defines the agents: role, goal, backstory, model
+(`reasoning` or `coding`), tools and `max_iter`. Use another file with
+`--agents-config`. `{repo}` and `{request}` are replaced in agent text.
 
-You can add another agent to `agents.yaml` and assign tasks to it in `tasks.yaml`. Only the developer agent should have `patch_python_file` if you want read-only analysis/review agents. `run_pytest` requires `--allow-tests`.
+- Tool names: `list_project_files`, `read_project_file`, `preview_project_patch`,
+  `patch_project_file`, `create_project_file`, `run_pytest` (the last needs
+  `--allow-tests`).
+- `use_system_prompt: false` is available for models that reject the system role.
 
-To use other YAML files:
+`config/tasks.yaml` defines the stages: which agent runs each one and the prompt
+it receives. Use another file with `--tasks-config`.
 
-```bash
-python main.py --repo "$HOME/projects/sample-python-project" --agents-config /path/agents.yaml --tasks-config /path/tasks.yaml --message "Fix a bug"
-```
+| Stage | Runs in | Default agent |
+| --- | --- | --- |
+| `select` | every run | planner |
+| `create` | edit runs; remove the stage to forbid new files | developer |
+| `edit` | edit runs, and repair rounds | developer |
+| `explain` | edit runs; remove the stage to skip it | explainer |
+| `analyze` | `--analyze` runs | explainer |
 
-## Explanation of completed tasks
+Each stage has `agent`, `description` and `expected_output`. The host fills
+`{placeholders}` in the description, such as `{request}`, `{listing}` or
+`{file_content}`; the comments in `tasks.yaml` list them per stage. Stages with
+`tool_guidance` have a `tools` and a `text` wording, and `{tool_guidance}`
+becomes the one matching how the agent runs.
 
-After the planner and developer finish, the `explainer` agent runs a separate `explain` task (both configured in YAML). It describes the request, confirmed code changes, rationale, test results, and any unfinished work. Its explanation appears in the terminal and in both Markdown and HTML logs under **EXPLANATION OF WORK COMPLETED**. The report is based on the developer's task output, so review the actual files for critical changes. The explainer has read-only tools and cannot modify code.
+To add house rules, edit the wording of a description. To give a stage to a
+different agent, define the agent in `agents.yaml` and name it under `agent`.
+The set of stages is fixed. A configuration that drops a placeholder the
+pipeline depends on (for example `{edit_format}`), misspells one, or names an
+undefined agent is rejected before any model is called.
 
-You can customize its instructions in `config/tasks.yaml` or its role in `config/agents.yaml`.
+## Scope and safety
+
+- Only `.py` files are read, edited or created. Nothing is ever deleted or
+  overwritten wholesale; a new file cannot replace an existing one.
+- `--allowed-paths` limits editing and file creation to the listed files or directories;
+  `--read-only-paths` can be read but never edited.
+- Symlink escapes, protected directories, secrets files and binary files are
+  rejected. Every patch and every new file is syntax-checked before it is written.
+- Running tests executes project code: use `--allow-tests` only for trusted
+  projects or in a sandbox.
+- A journaled change proves that something was written, not that it is correct.
+  Passing tests only prove what your tests cover. Review the diff.
 
 ## Logs and backups
 
-The standalone agent includes a dedicated `logs/` directory. Each run automatically writes **both** `logs/run-<timestamp>.md` and `logs/run-<timestamp>.html` with the request, configuration summary, console activity, and final result or error. Open the `.html` file in a browser for a readable report; HTML is generated even if the agent fails after logging starts. View the newest logs with:
+Each run writes `logs/run-<timestamp>.log` with the request, configuration,
+console transcript, the explanation or analysis report, token usage as reported
+by the provider, the verified status and the undo command. Use `--log-dir` for
+another directory.
+
+Backups and undo journals go to `backups/` beside this tool (or `--backup-dir`).
+Both directories stay outside the target project and may contain private source
+code; do not share them or `.env` unreviewed.
+
+## Undo
 
 ```bash
-ls -lt logs/
-less "$(ls -t logs/run-*.md | head -n 1)"
-xdg-open "$(ls -t logs/run-*.html | head -n 1)"
+python main.py --repo "$HOME/projects/sample" --undo            # latest run
+python main.py --repo "$HOME/projects/sample" --list-runs
+python main.py --repo "$HOME/projects/sample" --undo RUN_ID
 ```
 
-To use another directory, pass `--log-dir /path/to/logs`.
+Undo restores every file a run patched and removes the files (and empty
+directories) it created. It refuses to overwrite a file changed
+since the run, to undo an older run while a newer one is outstanding, and to use
+an altered backup. It does not reverse side effects of pytest. If the run used
+`--backup-dir`, pass the same directory when undoing; the exact command is
+printed after each edit run.
 
-Backups: **`backups/` inside this standalone agent directory** by default (or `--backup-dir` to override). Both logs and backups remain outside the target sample-python-project project. File tools only edit existing `.py` files and reject symlink escapes and protected directories. Running tests executes project code: use `--allow-tests` only for trusted projects or a sandbox. Do not share `.env` or unreviewed logs containing private source or secrets.
+## Code layout
 
-## Undo changes (no Git or API key needed)
+| File | Purpose |
+| --- | --- |
+| `main.py` | Command line, run setup, final report and exit code |
+| `pipeline.py` | Runs the stages for the two run types |
+| `edit_protocol.py` | Parse text answers into exact, unambiguous edits |
+| `repo_context.py` | File listing, file selection, run diffs |
+| `crew_setup.py` | Build agents from YAML; decide tool modes |
+| `task_config.py` | Load and validate the stage prompts in `tasks.yaml` |
+| `tool_probe.py` | Check whether a model really calls CrewAI tools |
+| `models.py` | Model settings from `.env`; `--check-models` |
+| `agent_tools.py` | Read, preview, patch, create and pytest tools |
+| `config.py` | Path rules for the target repository |
+| `undo.py` | Edit journal and undo |
+| `run_log.py` | Console capture and log files |
 
-Every successful agent patch is recorded in an undo journal inside the standalone `backups/` directory. To undo the most recent run's edits:
+Run the tests (no model or CrewAI installation needed):
 
 ```bash
-python main.py --repo "$HOME/projects/sample-python-project" --undo
+python -m pytest tests
 ```
 
-See run IDs and undo a specific latest outstanding run:
-
-```bash
-python main.py --repo "$HOME/projects/sample-python-project" --list-runs
-python main.py --repo "$HOME/projects/sample-python-project" --undo RUN_ID
-```
-
-Undo restores all patched Python files from the selected run in reverse edit order. It **refuses** to overwrite a file changed after the agent edited it (checksum conflict), refuses to undo an older run while newer outstanding edits exist, and refuses altered backups. It does not reverse arbitrary side effects from pytest or external commands. Only edits made by this version are journaled; earlier backups cannot be automatically undone through `--undo`. If you used a custom `--backup-dir` for the run, pass the same directory when undoing.
-
-### Execution log formatting (no Markdown package required)
-
-Each run saves `logs/run-<timestamp>.md` and a matching self-contained `.html` file.
-The execution transcript is captured as preformatted text so CrewAI's verbose
-output, indentation, and code snippets are preserved. Separate sections contain
-per-task results, the explainer's report, and the final result. The HTML renderer
-uses only the Python standard library and escapes agent/tool output for safety.
-No `Markdown` PyPI dependency is needed.
-
-### Undo command displayed after each run
-
-After a coding run, the terminal prints the exact command for undoing **that run**,
-including its run ID and repository path. The command is also included in the
-Markdown and HTML logs under **Undo this run**. When no edits were recorded,
-the output states that there is nothing to undo. A custom `--backup-dir` is
-included in the command when supplied.
-
-### Token usage
-
-No maximum token count is imposed by this agent, either per request or per run.
-CrewAI provider-reported token usage is displayed when available.
-
-
-
-## Python-only scope
-
-The agent lists, reads, previews, and edits only existing `.py` files. Other languages, documentation and configuration files cannot be accessed through the agent file tools. Python patches are AST syntax-checked. `--allowed-paths` and `--read-only-paths` remain available. `--allow-tests` enables pytest on trusted repositories. Backups, undo, HTML/Markdown logs, and separate reasoning/coding models remain supported.
+Use `python main.py --help` for all options and `--help-guide` for a longer guide.
