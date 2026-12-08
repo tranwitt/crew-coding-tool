@@ -13,6 +13,7 @@ task_config). An edit only counts when it appears in the undo journal.
 """
 import json
 import re
+from pathlib import Path
 
 import languages
 import test_runner
@@ -339,6 +340,7 @@ def explain_changes(runner, tasks, cfg, request, reports, edits, test_status):
     outcome = '\n'.join(
         f'- {r["file"]}: '
         + ('created' if r.get('created') else
+           'changed, but only in whitespace (the code is the same)' if r.get('whitespace_only') else
            'changed' if r['complete'] else
            'no change needed' if r['unchanged'] else
            'changed, but a later edit failed' if r['verified'] else
@@ -417,6 +419,20 @@ def repair_after_tests(runner, tasks, cfg, request, plan_context, test_output, *
 # Stage: write a unit test for the run's changes
 # --------------------------------------------------------------------------
 
+def whitespace_only(cfg, edits, filename):
+    """True if the run changed ``filename`` only in whitespace, in a language where that is cosmetic."""
+    language = languages.for_path(filename)
+    first = next((edit for edit in edits if edit['file'] == filename), None)
+    if language is None or language.checks == 'python' or not first or not first.get('backup'):
+        return False
+    try:
+        before, after = Path(first['backup']).read_bytes(), cfg.file(filename).read_bytes()
+    except (ValueError, OSError):
+        return False
+    squeeze = lambda data: re.sub(rb'\s+', b' ', data).strip()  # noqa: E731
+    return before != after and squeeze(before) == squeeze(after)
+
+
 def _verdict(code):
     return {0: 'passed', 1: 'failed', 2: 'failed (did not build or import)', 5: 'no tests ran'}.get(code, 'not run')
 
@@ -431,10 +447,11 @@ def write_tests_stage(runner, tasks, cfg, request, plan_context, *, create_tool,
     """
     edits = edits_in_run()
     written = [name for name in files_written(edits)
-               if not (name.startswith('tests/') and languages.for_path(name) is not None)]
+               if not (name.startswith('tests/') and languages.for_path(name) is not None)
+               and not whitespace_only(cfg, edits, name)]
     target = next((name for name in written if test_runner.test_path_for(name, lambda _: False)), None)
     if target is None:
-        print('CREWAI TESTS: no changed file in a language with tests; none written', flush=True)
+        print('CREWAI TESTS: no code change in a language with tests; none written', flush=True)
         return []
     filename = test_runner.test_path_for(target, lambda name: (cfg.root / name).exists())
     language = languages.for_path(filename)
@@ -513,6 +530,10 @@ def run_edit_pipeline(*, cfg, request, runner, tasks, patch_tool, edits_in_run, 
         report = edit_file(runner, tasks, cfg, request, filename, plan_context,
                            status['created_files'], patch_tool=patch_tool,
                            max_inline_chars=max_inline_chars, **common)
+        if report['complete'] and whitespace_only(cfg, edits_in_run(), filename):
+            report['whitespace_only'] = True
+            print(f'CREWAI WARNING: the change to {filename} is whitespace only; the code is unchanged',
+                  flush=True)
         status['reports'].append(report)
         key = ('completed_files' if report['complete'] else
                'unchanged_files' if report['unchanged'] else 'incomplete_files')

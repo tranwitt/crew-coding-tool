@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from crewai.tools import tool
 import languages
+import test_runner
 from config import Config
 from repo_context import (as_newline as _as, list_source_files,
                           text_and_newline as _text_and_newline)
@@ -117,7 +118,6 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
             data = content.encode('utf-8')
             if len(data) > 300_000:
                 return 'ERROR: File too large'
-            check = languages.check_source(path, content, root=cfg.root)
             missing, parent = [], path.parent
             while not parent.exists():
                 missing.append(parent)
@@ -127,11 +127,20 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
                 for directory in reversed(missing):
                     directory.mkdir()
                     created_dirs.append(directory.relative_to(cfg.root).as_posix())
+                # Checked once its folder exists, so includes relative to it resolve.
+                check = languages.check_source(path, content, root=cfg.root)
                 # Exclusive mode: never overwrite a file that appeared in the meantime.
                 with open(path, 'xb') as output:
                     output.write(data)
                     output.flush()
                     os.fsync(output.fileno())
+                if test_runner.is_native_test(filename):
+                    # A C/C++ test must build into a program, not only compile.
+                    verdict, output_text = test_runner.build_test(cfg.root, filename)
+                    if verdict == 'build':
+                        raise SyntaxError(f'{path.name} does not build into a test program:\n{output_text}')
+                    if verdict == 'none' and not check:
+                        check = f'unchecked: {output_text}'
                 record_edit(cfg, filename, None, None, data, created_dirs=created_dirs,
                             syntax_check=check or 'passed')
             except Exception:

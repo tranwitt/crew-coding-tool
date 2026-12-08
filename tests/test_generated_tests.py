@@ -74,11 +74,14 @@ class RunnerTests(unittest.TestCase):
         self.assertIn('motor_speed(&m) == 5500', text)  # the assert message reaches the model
         self.assertNotIn(str(self.root), text)            # paths are project-relative
 
-        self.write('tests/test_build.c', 'int main(void) { return missing(); }\n')
+        self.write('tests/test_build.c', 'int missing(void);\nint main(void) { return missing(); }\n')
         code, text = test_runner.run_native_tests(self.root)
         self.assertEqual(code, 2)
         self.assertIn('BUILD ERROR tests/test_build.c', text)
+        self.assertIn('undefined reference', text)  # a link error: compiling alone would not catch it
         self.assertIn('1 passed, 1 failed, 1 did not build', text)
+        self.assertEqual(test_runner.build_test(self.root, 'tests/test_build.c')[0], 'build')
+        self.assertEqual(test_runner.build_test(self.root, 'tests/test_pass.c'), ('pass', ''))
 
     def test_without_a_compiler_nothing_is_run(self):
         self.write('tests/test_pass.c', 'int main(void) { return 0; }\n')
@@ -196,6 +199,37 @@ class GeneratedCTests(PipelineCase):
         status, _ = self.run_flow(model, {'planner': 'text', 'developer': 'text'}, write_tests=True)
         self.assertTrue(status['generated_tests'][0]['created'])
         self.assertEqual(status['generated_tests'][0]['before'], 'failed')
+
+    def test_a_test_including_the_source_relative_to_tests_is_checked_not_waved_through(self):
+        # Seen in a real run: '#include "../test.c"' while tests/ did not exist yet, and
+        # no rename of the source's main(). The check must see the include and the error.
+        broken = '```c\n#include <assert.h>\n#include "../src/motor.c"\nint main(void) { return 0; }\n```'
+        fixed = c_test((9000, 5500)).replace('#include "src/motor.c"', '#include "../src/motor.c"')
+        answers, feedback = iter([broken, fixed]), []
+        base = self.model([motor_edit(5500)], None)
+
+        def model(task):
+            if 'Write the unit test file' in task.description:
+                feedback.append(task.description)
+                return next(answers)
+            return base(task)
+
+        status, _ = self.run_flow(model, {'planner': 'text', 'developer': 'text'}, write_tests=True)
+        self.assertIn('redefinition of', feedback[1])
+        self.assertEqual(status['generated_tests'][0]['before'], 'failed')
+        self.assertEqual(status['generated_tests'][0]['after'], 'passed')
+        self.assertEqual(status['syntax_checks']['tests/test_motor.c'], 'passed')
+
+    def test_a_whitespace_only_change_is_flagged_and_gets_no_test(self):
+        reindent = ('src/motor.c\n<<<<<<< SEARCH\n    return m->rpm > 6000 ? 6000 : m->rpm;\n=======\n'
+                    '        return m->rpm > 6000 ? 6000 : m->rpm;\n>>>>>>> REPLACE\n')
+        explained = []
+        status, calls = self.run_flow(self.model([reindent], 'unused', explained),
+                                      {'planner': 'text', 'developer': 'text'}, explain=True, write_tests=True)
+        self.assertTrue(status['reports'][0]['whitespace_only'])
+        self.assertEqual(status['generated_tests'], [])
+        self.assertFalse(any('Write the unit test file' in call.description for call in calls))
+        self.assertIn('src/motor.c: changed, but only in whitespace', explained[0])
 
     def test_write_tests_needs_test_execution(self):
         with self.assertRaisesRegex(ValueError, '--allow-tests'):

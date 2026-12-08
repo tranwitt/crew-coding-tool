@@ -54,8 +54,11 @@ def native_tests(root) -> list[str]:
     return found
 
 
-def _build_and_run(root: Path, relative: str, workdir: Path) -> tuple[str, str]:
-    """Return (verdict, output) for one test: 'pass', 'fail', 'build' (error) or 'none' (no compiler)."""
+def _build_and_run(root: Path, relative: str, workdir: Path, run: bool = True) -> tuple[str, str]:
+    """Return (verdict, output) for one test: 'pass', 'fail', 'build' (error) or 'none' (no compiler).
+
+    With run=False the test is only built: 'pass' then means it built.
+    """
     language = languages.for_path(relative)
     program = languages._program(language.test[0])
     if program is None:
@@ -74,6 +77,8 @@ def _build_and_run(root: Path, relative: str, workdir: Path) -> tuple[str, str]:
         return 'build', str(exc)
     if built.returncode != 0:
         return 'build', _tail(built.stderr or built.stdout).replace(str(root) + os.sep, '')
+    if not run:
+        return 'pass', ''
     try:
         ran = subprocess.run([str(binary)], cwd=root, capture_output=True, text=True, encoding='utf-8',
                              errors='replace', timeout=RUN_TIMEOUT, check=False, env=env)
@@ -85,6 +90,12 @@ def _build_and_run(root: Path, relative: str, workdir: Path) -> tuple[str, str]:
     if ran.returncode != 0:
         return 'fail', f'exit code {ran.returncode}' + (f'\n{output}' if output else '')
     return 'pass', output
+
+
+def build_test(root, relative) -> tuple[str, str]:
+    """Build one C/C++ test without running it: ('pass'|'build'|'none', output)."""
+    with tempfile.TemporaryDirectory(prefix='crew-build-') as workdir:
+        return _build_and_run(Path(root), relative, Path(workdir), run=False)
 
 
 def run_native_tests(root, files=None):

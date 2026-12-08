@@ -107,6 +107,8 @@ def is_python(path) -> bool:
 # --------------------------------------------------------------------------
 
 _MISSING_INCLUDE = re.compile(r"fatal error: .*(No such file or directory|file not found)", re.I)
+# A missing .c/.cpp include is the project's own source at a wrong path, not an SDK header.
+_MISSING_SOURCE = re.compile(r"fatal error: '?[^\s:']+\.(?:c|cc|cpp|cxx)'?:? (?:No such file|file not found)", re.I)
 
 
 def _program(spec: str) -> str | None:
@@ -177,7 +179,8 @@ def check_source(path, text: str, *, original: str | None = None, root=None) -> 
     if verdict == 'none':
         programs = ', '.join(sorted({c[0] for c in language.checks}))
         return f'unchecked: no compiler for {language.name} found ({programs})'
-    if _MISSING_INCLUDE.search(output) and all(
+    missing = _MISSING_INCLUDE.search(output)
+    if missing and not _MISSING_SOURCE.search(output) and all(
             _MISSING_INCLUDE.search(line) or 'error:' not in line for line in output.splitlines()):
         return 'unchecked: a header it includes is not available here'
     if original is not None and _compile(language, original, path, root)[0] == 'fail':
