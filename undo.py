@@ -42,8 +42,12 @@ def atomic_write(path: Path, data: bytes, mode: int | None = None):
 
 
 def record_edit(cfg, filename: str, backup: Path | None, before: bytes | None, after: bytes,
-                created_dirs=()):
-    """Journal one write. ``backup`` and ``before`` are None for a file the run created."""
+                created_dirs=(), syntax_check: str | None = None):
+    """Journal one write. ``backup`` and ``before`` are None for a file the run created.
+
+    ``syntax_check`` is what the write tool's check found: 'passed', or
+    'unchecked: <reason>' (see languages.check_source).
+    """
     run_id = ACTIVE_RUN.get()
     if run_id is None:
         return  # Only CLI-driven runs are journaled.
@@ -53,10 +57,13 @@ def record_edit(cfg, filename: str, backup: Path | None, before: bytes | None, a
     else:
         data = {'run_id': run_id, 'repo': str(cfg.root), 'created_utc': datetime.now(timezone.utc).isoformat(), 'undone': False, 'edits': []}
     if backup is None:
-        data['edits'].append({'file': filename, 'created': True, 'backup': None, 'before_sha256': None,
-                              'after_sha256': digest(after), 'created_dirs': list(created_dirs)})
+        entry = {'file': filename, 'created': True, 'backup': None, 'before_sha256': None,
+                 'after_sha256': digest(after), 'created_dirs': list(created_dirs)}
     else:
-        data['edits'].append({'file': filename, 'backup': str(backup), 'before_sha256': digest(before), 'after_sha256': digest(after)})
+        entry = {'file': filename, 'backup': str(backup), 'before_sha256': digest(before), 'after_sha256': digest(after)}
+    if syntax_check:
+        entry['syntax_check'] = syntax_check
+    data['edits'].append(entry)
     atomic_write(path, json.dumps(data, indent=2).encode('utf-8'))
 
 

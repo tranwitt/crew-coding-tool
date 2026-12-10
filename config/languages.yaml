@@ -1,0 +1,60 @@
+# The languages the tool may read and edit. A file whose extension is not listed
+# here cannot be read or edited, whatever the model asks for.
+#
+#   extensions  file endings that belong to the language
+#   fences      code-fence tags accepted for it in a model's answer (```cpp)
+#   check       how an edited file is checked before it is written:
+#                 python  - Python's own parser (ast)
+#                 a list of commands, each run on the file's new text (stdin);
+#                 the check passes when any one of them exits 0. The first word
+#                 names the program, with alternatives "cc|gcc|clang": the first
+#                 one installed is used. With none installed the edit is written
+#                 and reported "unchecked".
+#               An edit is refused only when it breaks a file that passed before
+#               (or a new file that fails): a file that already failed here,
+#               say for headers this machine does not have, is written and
+#               reported "unchecked".
+#   outline     how the planner's file listing names a file's top-level parts:
+#                 python - classes and functions (ast); c - functions and types
+#   test        optional; how unit tests named tests/test_*<extension> are run
+#               with --allow-tests, and the kind of test --write-tests writes:
+#                 pytest - Python tests, run with pytest
+#                 a command that builds ONE test file into a program, with
+#                 {source} and {binary} placeholders. The host adds the project
+#                 root to the include path, runs the program, and counts exit
+#                 code 0 as a pass. No test framework is needed: a test is a
+#                 file with assert() calls and its own main().
+#
+# Adding a language = adding an entry.
+
+python:
+  extensions: [.py]
+  fences: [python, py, python3]
+  check: python
+  outline: python
+  test: pytest
+
+c:
+  extensions: [.c]
+  fences: [c]
+  check:
+    - [cc|gcc|clang, -fsyntax-only, -w, -x, c, -]
+  outline: c
+  test: [cc|gcc|clang, -g, -O0, -w, '{source}', -o, '{binary}', -lm]
+
+cpp:
+  extensions: [.cpp, .cc, .cxx, .hpp, .hh, .hxx]
+  fences: [cpp, c++, cc, cxx, hpp]
+  check:
+    - [c++|g++|clang++, -fsyntax-only, -w, -x, c++, -]
+  outline: c
+  test: [c++|g++|clang++, -g, -O0, -w, '{source}', -o, '{binary}', -lm]
+
+# A .h file may be C or C++: it passes if either compiler accepts it.
+c-header:
+  extensions: [.h]
+  fences: [c, cpp, c++, h]
+  check:
+    - [cc|gcc|clang, -fsyntax-only, -w, -x, c, -]
+    - [c++|g++|clang++, -fsyntax-only, -w, -x, c++, -]
+  outline: c

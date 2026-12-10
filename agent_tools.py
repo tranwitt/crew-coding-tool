@@ -1,4 +1,3 @@
-import ast
 import difflib
 import json
 import os
@@ -7,12 +6,14 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
-from pathlib import Path
 from uuid import uuid4
 
 from crewai.tools import tool
-from config import Config, EXCLUDED
-from repo_context import as_newline as _as, text_and_newline as _text_and_newline
+import languages
+import test_runner
+from config import Config
+from repo_context import (as_newline as _as, list_source_files,
+                          text_and_newline as _text_and_newline)
 from undo import record_edit
 
 
@@ -26,25 +27,13 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
 
     @tool('list_project_files')
     def list_project_files() -> str:
-        """List Python files in the repository, including read-only paths."""
-        files = []
-        for directory, dirs, names in os.walk(cfg.root, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if d not in EXCLUDED and not (Path(directory) / d).is_symlink())
-            for name in sorted(names):
-                if name.endswith('.py'):
-                    relative = (Path(directory) / name).relative_to(cfg.root)
-                    try:
-                        cfg.file(str(relative))
-                        files.append(str(relative))
-                    except (ValueError, FileNotFoundError):
-                        pass
-            if len(files) >= 1000:
-                break
-        return '\n'.join(files[:1000]) or '(no editable files found)'
+        """List the source files in the repository (the languages in config/languages.yaml), including read-only paths."""
+        files = list_source_files(cfg, for_edit=False, limit=1000)
+        return '\n'.join(files) or '(no editable files found)'
 
     @tool('read_project_file')
     def read_project_file(filename: str) -> str:
-        """Read a Python source file by its project-relative filename, up to 100000 characters."""
+        """Read a source file by its project-relative filename, up to 100000 characters."""
         try:
             path = cfg.file(filename)
             if path.stat().st_size > 300_000:
@@ -58,7 +47,7 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
 
     @tool('patch_project_file')
     def patch_project_file(filename: str, old_text: str, new_text: str) -> str:
-        """Replace one unique exact fragment in an existing Python file; syntax-check, back up, and write atomically. For an empty file, pass an empty old_text and the full content as new_text."""
+        """Replace one unique exact fragment in an existing source file; syntax-check, back up, and write atomically. For an empty file, pass an empty old_text and the full content as new_text."""
         try:
             emit('patch_attempt', file=filename)
             path = cfg.file(filename, for_edit=True)
@@ -80,8 +69,7 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
             if revised == original:
                 emit('patch_no_change', file=filename)
                 return 'ERROR: Patch would not change the file'
-            if path.suffix.lower() == ".py":
-                ast.parse(revised, filename=str(path))
+            check = languages.check_source(path, revised, original=original, root=cfg.root)
             on_disk = (revised.replace('\n', '\r\n') if newline == '\r\n' else revised).encode('utf-8')
             run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '-' + uuid4().hex[:8]
             backup = cfg.backup_root / run_id / path.relative_to(cfg.root)
@@ -100,21 +88,24 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
                 if os.path.exists(temp_name):
                     os.unlink(temp_name)
             try:
-                record_edit(cfg, filename, backup, original_bytes, on_disk)
+                record_edit(cfg, filename, backup, original_bytes, on_disk, syntax_check=check or 'passed')
             except Exception:
                 # Never leave an untracked edit when journaling fails.
                 os.replace(backup, path)
                 raise
-            emit('patch_success', file=filename, backup=str(backup))
+            emit('patch_success', file=filename, backup=str(backup), **({'check': check} if check else {}))
             diff = ''.join(difflib.unified_diff(original.splitlines(True), revised.splitlines(True), fromfile=filename+' (before)', tofile=filename+' (after)'))
-            return json.dumps({'status': 'updated', 'file': filename, 'backup': str(backup), 'diff': diff[:16000]})
+            result = {'status': 'updated', 'file': filename, 'backup': str(backup), 'diff': diff[:16000]}
+            if check:
+                result['check'] = check  # Written, but the syntax could not be verified here.
+            return json.dumps(result)
         except (ValueError, OSError, UnicodeError, SyntaxError, PermissionError) as exc:
             emit('patch_error', file=filename, error=f'{type(exc).__name__}: {exc}')
             return f'ERROR: {type(exc).__name__}: {exc}'
 
     @tool('create_project_file')
     def create_project_file(filename: str, content: str) -> str:
-        """Create a new Python file that does not exist yet; syntax-check, write, and journal it for undo."""
+        """Create a new source file that does not exist yet; syntax-check, write, and journal it for undo."""
         try:
             emit('create_attempt', file=filename)
             path = cfg.file(filename, must_exist=False, for_edit=True)
@@ -127,7 +118,6 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
             data = content.encode('utf-8')
             if len(data) > 300_000:
                 return 'ERROR: File too large'
-            ast.parse(content, filename=str(path))
             missing, parent = [], path.parent
             while not parent.exists():
                 missing.append(parent)
@@ -137,12 +127,22 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
                 for directory in reversed(missing):
                     directory.mkdir()
                     created_dirs.append(directory.relative_to(cfg.root).as_posix())
+                # Checked once its folder exists, so includes relative to it resolve.
+                check = languages.check_source(path, content, root=cfg.root)
                 # Exclusive mode: never overwrite a file that appeared in the meantime.
                 with open(path, 'xb') as output:
                     output.write(data)
                     output.flush()
                     os.fsync(output.fileno())
-                record_edit(cfg, filename, None, None, data, created_dirs=created_dirs)
+                if test_runner.is_native_test(filename):
+                    # A C/C++ test must build into a program, not only compile.
+                    verdict, output_text = test_runner.build_test(cfg.root, filename)
+                    if verdict == 'build':
+                        raise SyntaxError(f'{path.name} does not build into a test program:\n{output_text}')
+                    if verdict == 'none' and not check:
+                        check = f'unchecked: {output_text}'
+                record_edit(cfg, filename, None, None, data, created_dirs=created_dirs,
+                            syntax_check=check or 'passed')
             except Exception:
                 # Never leave an untracked file or directory behind.
                 if path.is_file() and path.read_bytes() == data:
@@ -153,8 +153,11 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
                     except OSError:
                         pass
                 raise
-            emit('create_success', file=filename)
-            return json.dumps({'status': 'created', 'file': filename, 'lines': content.count('\n')})
+            emit('create_success', file=filename, **({'check': check} if check else {}))
+            result = {'status': 'created', 'file': filename, 'lines': content.count('\n')}
+            if check:
+                result['check'] = check
+            return json.dumps(result)
         except (ValueError, OSError, UnicodeError, SyntaxError, PermissionError) as exc:
             emit('create_error', file=filename, error=f'{type(exc).__name__}: {exc}')
             return f'ERROR: {type(exc).__name__}: {exc}'
@@ -174,9 +177,9 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
                 if count != 1:
                     return f'ERROR: Expected one nonempty match; found {count}'
                 revised = original.replace(old_text, new_text, 1)
-            if path.suffix.lower() == ".py":
-                ast.parse(revised, filename=str(path))
-            return ''.join(difflib.unified_diff(original.splitlines(True), revised.splitlines(True), fromfile=filename, tofile=filename+' (proposed)'))[:16000]
+            check = languages.check_source(path, revised, original=original, root=cfg.root)
+            note = f'({check})\n' if check else ''
+            return note + ''.join(difflib.unified_diff(original.splitlines(True), revised.splitlines(True), fromfile=filename, tofile=filename+' (proposed)'))[:16000]
         except (ValueError, OSError, UnicodeError, SyntaxError, PermissionError) as exc:
             emit('preview_error', file=filename, error=str(exc))
             return f'ERROR: {exc}'

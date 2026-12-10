@@ -4,6 +4,7 @@
 #   select   choose the files a run works on          (every run)
 #   create   write one new file                       (edit runs; remove the stage to forbid new files)
 #   edit     change one file                          (edit runs)
+#   tests    write one unit test for the run's changes  (edit runs with --write-tests)
 #   explain  describe what an edit run did            (edit runs; remove the stage to skip it)
 #   analyze  answer the request without editing       (--analyze runs)
 #
@@ -13,8 +14,8 @@
 # The other placeholders are listed above each stage. A placeholder marked
 # "required" must stay in the description; unknown placeholders are rejected.
 tasks:
-  # {listing}    required. Python files with their top-level definitions.
-  # {file_scope} "editable Python files" (edit run) or "Python files" (analysis run).
+  # {listing}    required. Source files with their top-level definitions.
+  # {file_scope} "editable source files" (edit run) or "source files" (analysis run).
   # {purpose}    "must be edited" or "must be read to answer the request".
   # {new_file_guidance} the new_file_guidance text below on edit runs that may
   #              create files; empty otherwise.
@@ -23,8 +24,9 @@ tasks:
   select:
     agent: planner
     new_file_guidance: >-
-      If the request needs a Python file that does not exist yet, add a line
-      "NEW: path/to/new_file.py - one sentence saying what it contains" for it.
+      If the request needs a source file that does not exist yet, add a line
+      "NEW: path/to/new_file.ext - one sentence saying what it contains" for it,
+      using the language and file endings of the files around it.
       Create a file only when the code does not belong in an existing one.
     tool_guidance:
       tools: You may use your read-only tools to inspect files before answering.
@@ -38,10 +40,10 @@ tasks:
       {listing}
       </files>
       Decide which of these existing files {purpose}. Answer with one line per file, most important first, in exactly this form:
-      FILE: path/to/file.py - one sentence saying why
+      FILE: path/to/file.ext - one sentence saying why
       {new_file_guidance}
       Then add essential interface constraints as short bullet points. Use only paths from the list. Limit to 600 words. Do not write code and do not edit.
-    expected_output: "FILE: lines naming existing Python files, then brief constraints."
+    expected_output: "FILE: lines naming existing source files, then brief constraints."
 
   # {filename}      required. The file to create; it does not exist yet.
   # {create_format} required. How to return the file so the host can write it.
@@ -72,13 +74,13 @@ tasks:
       Never claim a file was created. Do not run tests.
       {feedback}
     expected_output: >-
-      The complete new file in one python code block (or a confirmed create tool result). No narrative.
+      The complete new file in one code block (or a confirmed create tool result). No narrative.
 
   # {filename}     required. The one file this task may change.
   # {file_content} required. The current file, or a note that it is too large to show.
   # {edit_format}  required. How to write edits so the host can apply them.
   # {feedback}     required. Empty on the first attempt; the validation error on a retry.
-  #                After failing tests, the pytest output of a repair round.
+  #                After failing tests, the test output of a repair round.
   # {plan}         The select stage's answer, shortened.
   # {created_files} Files created earlier in this run, so imports and names match.
   edit:
@@ -109,9 +111,46 @@ tasks:
     expected_output: >-
       SEARCH/REPLACE blocks for the file (or a confirmed patch tool result). No narrative.
 
-  # {outcome} required. One host-verified line per file.
+  # {filename}      required. The test file to write (tests/test_<source>.<ext>).
+  # {create_format} required. How to write a test for this language, and how to return it.
+  # {feedback}      required. Empty on the first attempt; the validation error on a retry.
+  # {sources}       The current content of the source files the run changed, in this language.
+  # {diff}          What the run changed, as a unified diff.
+  # {plan}          The select stage's answer, shortened.
+  # After this stage the host runs the test on a copy of the project as it was
+  # before the run (it should fail there) and on the changed project (it should pass).
+  tests:
+    agent: developer
+    tool_guidance:
+      tools: >-
+        You may call create_project_file(filename, content) directly. Unless that
+        tool confirms "status": "created", your final answer must contain the
+        file in the format below; the host application writes it.
+      text: >-
+        You have NO tools in this task. Do not attempt tool calls and ignore any
+        instruction to call one: the host application writes the file you return.
+    description: |-
+      Repository: {repo}
+      User request: {request}
+      This run changed the code as follows:
+      <diff>
+      {diff}
+      </diff>
+      Current content of the changed files:
+      {sources}
+      Write the unit test file {filename}. It does not exist yet. {tool_guidance}
+      Test the behaviour the USER REQUEST asks for, as the request states it, not whatever the code happens to do. At least one test must fail on the code as it was before this diff, and all must pass on the code above. Cover the boundary cases the request implies. Keep tests fast and deterministic.
+      {create_format}
+      Never claim a file was created. Do not run tests.
+      {feedback}
+    expected_output: >-
+      The complete test file in one code block (or a confirmed create tool result). No narrative.
+
+  # {outcome} required. One host-verified line per file, with the result of the
+  #           syntax check (parser or compiler) the file passed before it was written.
   # {diff}    required. What was actually written, as a unified diff.
-  # {tests}   The pytest results before and after the edits, or a note that tests were not run.
+  # {tests}   Test results before and after the edits (pytest and C/C++ tests), the
+  #           generated test's results, or a note that tests were not run.
   # This stage always runs without tools: everything it needs is in the task.
   explain:
     agent: explainer
@@ -126,6 +165,7 @@ tasks:
       {diff}
       </diff>
       Tests: {tests}
+      A passed syntax check shows the code parses or compiles; it does not show that the change behaves correctly.
       Say in plain language what changed and why, what was verified, and what is failed, incomplete or unverified. Use exactly these Markdown headings:
       ## Task overview
       ## Work completed
@@ -134,7 +174,7 @@ tasks:
       ## Outstanding issues
     expected_output: A factual Markdown explanation with the specified headings.
 
-  # {listing}       Python files with their top-level definitions.
+  # {listing}       Source files with their top-level definitions.
   # {file_contents} required. Contents of the selected files.
   # {omitted}       Selected files that could not be shown, or nothing.
   analyze:
@@ -146,7 +186,7 @@ tasks:
       Repository: {repo}
       Request: {request}
       This is a read-only analysis: do not edit files and do not propose that you did. {tool_guidance}
-      Python files in the repository:
+      Source files in the repository:
       <files>
       {listing}
       </files>

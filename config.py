@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+import languages
+
 EXCLUDED = frozenset({'.git', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', 'node_modules', '.tox', 'dist', 'build', 'coverage', '.next', 'backups', 'logs'})
 
 @dataclass(frozen=True)
@@ -48,8 +50,9 @@ class Config:
         return any(target == scope or scope in target.parents for scope in scopes)
 
     def check_edit(self, target: Path) -> None:
-        if target.suffix.lower() != '.py':
-            raise PermissionError('Only Python .py files may be edited')
+        if target.suffix.lower() not in languages.suffixes():
+            raise PermissionError(f'{target.suffix or target.name} files may not be edited; '
+                                  'config/languages.yaml lists the languages that may')
         # Deny rules take precedence over allow rules, including nested paths.
         if self._matches(target, self.read_only_paths):
             raise PermissionError(f'Read-only path: {target.relative_to(self.root)}')
@@ -71,8 +74,9 @@ class Config:
             raise ValueError('Protected or binary file')
         if target.is_file() and b'\x00' in target.read_bytes()[:8192]:
             raise ValueError('Binary file not supported')
-        if target.suffix.lower() != '.py':
-            raise ValueError('Only Python .py files are supported')
+        if target.suffix.lower() not in languages.suffixes():
+            raise ValueError(f'{target.suffix or target.name} files are not supported; '
+                             'config/languages.yaml lists the languages that are')
         if for_edit:
             self.check_edit(target)
         if must_exist and not target.is_file():

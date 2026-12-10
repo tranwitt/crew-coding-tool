@@ -3,11 +3,13 @@
 Config, the patch tool and the undo journal are real; only CrewAI is replaced,
 so these tests run without a model or the crewai package.
 """
+import shutil
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     import crewai.tools  # noqa: F401
@@ -292,7 +294,7 @@ class FlowTests(PipelineCase):
 
         def model(task):
             if task.agent.name == 'planner':
-                self.assertIn('NEW: path/to/new_file.py', task.description)
+                self.assertIn('NEW: path/to/new_file.ext', task.description)
                 return ('FILE: app.py - use the helper\nNEW: pkg/manners.py - polite() helper\n'
                         'NEW: ../outside.py - nope\nNEW: app.py - exists\nNEW: notes.txt - not python')
             if 'Write the new file' in task.description:
@@ -499,3 +501,86 @@ class CrlfFlowTests(FlowTests):
         self.assertEqual(status['completed_files'], ['app.py'])
         self.assertEqual(self.app.read_bytes(),
                          APP.replace('"Hello " + name', '"Hello, " + name + "!"').replace('\n', '\r\n').encode())
+
+
+MOTOR_C = ('#include "motor.h"\n\n'
+           'int motor_speed(const motor_t *m) {\n'
+           '    return m->rpm > 6000 ? 6000 : m->rpm;\n'
+           '}\n')
+MOTOR_BLOCK = ('src/motor.c\n<<<<<<< SEARCH\n    return m->rpm > 6000 ? 6000 : m->rpm;\n=======\n'
+               '    return m->rpm > {limit} ? {limit} : m->rpm{end}\n>>>>>>> REPLACE\n')
+
+
+@unittest.skipUnless(shutil.which('cc') or shutil.which('gcc') or shutil.which('clang'), 'no C compiler')
+class CFlowTests(PipelineCase):
+    """A C project: the listing, the edit stage and compiler feedback on a retry."""
+
+    def setUp(self):
+        super().setUp()
+        (self.cfg.root / 'src').mkdir()
+        (self.cfg.root / 'src' / 'motor.h').write_text(
+            'typedef struct motor { int rpm; } motor_t;\nint motor_speed(const motor_t *m);\n')
+        self.motor = self.cfg.root / 'src' / 'motor.c'
+        self.motor.write_text(MOTOR_C)
+
+    def test_a_c_edit_that_does_not_compile_is_retried_with_the_compiler_error(self):
+        answers = iter([MOTOR_BLOCK.format(limit=5500, end=''), MOTOR_BLOCK.format(limit=5500, end=';')])
+
+        def model(task):
+            if task.agent.name == 'planner':
+                self.assertIn('src/motor.c (5 lines): motor_speed()', task.description)
+                self.assertIn('editable source files', task.description)
+                return 'FILE: src/motor.c - lower the limit'
+            self.assertIn('```c block', task.description)
+            return next(answers)
+
+        status, calls = self.run_flow(model, {'planner': 'text', 'developer': 'text'},
+                                      request='Lower the motor speed limit to 5500')
+        self.assertEqual(status['completed_files'], ['src/motor.c'])
+        self.assertEqual(self.motor.read_text(), MOTOR_C.replace('6000', '5500'))
+        retry = calls[-1].description
+        self.assertIn('PREVIOUS ATTEMPT FAILED VALIDATION', retry)
+        self.assertIn('motor.c does not compile after this edit', retry)
+        self.assertEqual(status['syntax_checks'], {'src/motor.c': 'passed'})
+        undo_run(self.cfg, 'testrun')
+        self.assertEqual(self.motor.read_text(), MOTOR_C)
+
+    def test_the_explanation_is_told_whether_the_syntax_was_checked(self):
+        def model(task):
+            if task.agent.name == 'planner':
+                return 'FILE: src/motor.c - lower the limit'
+            if task.agent.name == 'explainer':
+                self.assertIn('- src/motor.c: changed; syntax check before writing: NOT done '
+                              '(no compiler for c found', task.description)
+                self.assertIn('does not show that the change behaves correctly', task.description)
+                return '## Task overview\nok'
+            return MOTOR_BLOCK.format(limit=5500, end=';')
+
+        with mock.patch('languages.shutil.which', return_value=None):
+            status, _ = self.run_flow(model, {'planner': 'text', 'developer': 'text'}, explain=True)
+        self.assertEqual(status['report'], '## Task overview\nok')
+        self.assertTrue(status['syntax_checks']['src/motor.c'].startswith('unchecked: no compiler'))
+
+    def test_the_listing_names_the_macro_a_request_is_about(self):
+        self.motor.write_text('#define MOTOR_LIMIT 6000\n' + MOTOR_C)
+
+        def model(task):
+            if task.agent.name == 'planner':
+                self.assertIn('src/motor.c (6 lines): motor_speed(), #define MOTOR_LIMIT', task.description)
+                return 'FILE: src/motor.c'
+            return 'NO_CHANGES_NEEDED'
+
+        self.run_flow(model, {'planner': 'text', 'developer': 'text'})
+
+    def test_a_new_c_file_is_created_from_a_c_block(self):
+        def model(task):
+            if task.agent.name == 'planner':
+                return 'FILE: src/motor.c - caller\nNEW: src/limits.h - the speed limit'
+            if 'Write the new file' in task.description:
+                self.assertIn('```c code block', task.description)
+                return '```c\n#define MOTOR_LIMIT 5500\n```'
+            return 'NO_CHANGES_NEEDED'
+
+        status, _ = self.run_flow(model, {'planner': 'text', 'developer': 'text'})
+        self.assertEqual(status['new_files'], ['src/limits.h'])
+        self.assertEqual((self.cfg.root / 'src' / 'limits.h').read_text(), '#define MOTOR_LIMIT 5500\n')
