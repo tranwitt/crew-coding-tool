@@ -288,7 +288,7 @@ printed after each edit run.
 | `agent_tools.py` | Read, preview, patch, create and pytest tools |
 | `config.py` | Path rules for the target repository |
 | `languages.py` | Languages from `config/languages.yaml`: syntax checks and outlines |
-| `test_runner.py` | Build and run C/C++ tests; run a test on the project as it was before the run |
+| `testkit.py` | Build and run C/C++ tests; run a test on the project as it was before the run |
 | `undo.py` | Edit journal and undo |
 | `run_log.py` | Console capture and log files |
 
