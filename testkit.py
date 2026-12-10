@@ -162,7 +162,7 @@ def combine(python, native):
 # Generated tests
 # --------------------------------------------------------------------------
 
-def test_path_for(source: str, exists) -> str | None:
+def generated_test_path(source: str, exists) -> str | None:
     """Where a generated test for ``source`` goes: tests/test_<stem>.<ext>, numbered if taken.
 
     Returns None when the source's language has no tests (a .h header, say).
@@ -178,7 +178,7 @@ def test_path_for(source: str, exists) -> str | None:
     return None
 
 
-def test_instructions(test_file: str, sources) -> str:
+def generated_test_instructions(test_file: str, sources) -> str:
     """How to write the generated test ``test_file`` for the given project source files."""
     language = languages.for_path(test_file)
     if language.test == 'pytest':
