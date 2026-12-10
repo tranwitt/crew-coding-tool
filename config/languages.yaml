@@ -16,14 +16,23 @@
 #               reported "unchecked".
 #   outline     how the planner's file listing names a file's top-level parts:
 #                 python - classes and functions (ast); c - functions and types
+#   test        optional; how unit tests named tests/test_*<extension> are run
+#               with --allow-tests, and the kind of test --write-tests writes:
+#                 pytest - Python tests, run with pytest
+#                 a command that builds ONE test file into a program, with
+#                 {source} and {binary} placeholders. The host adds the project
+#                 root to the include path, runs the program, and counts exit
+#                 code 0 as a pass. No test framework is needed: a test is a
+#                 file with assert() calls and its own main().
 #
-# Adding a language = adding an entry. Tests (run_pytest) are still Python-only.
+# Adding a language = adding an entry.
 
 python:
   extensions: [.py]
   fences: [python, py, python3]
   check: python
   outline: python
+  test: pytest
 
 c:
   extensions: [.c]
@@ -31,6 +40,7 @@ c:
   check:
     - [cc|gcc|clang, -fsyntax-only, -w, -x, c, -]
   outline: c
+  test: [cc|gcc|clang, -g, -O0, -w, '{source}', -o, '{binary}', -lm]
 
 cpp:
   extensions: [.cpp, .cc, .cxx, .hpp, .hh, .hxx]
@@ -38,6 +48,7 @@ cpp:
   check:
     - [c++|g++|clang++, -fsyntax-only, -w, -x, c++, -]
   outline: c
+  test: [c++|g++|clang++, -g, -O0, -w, '{source}', -o, '{binary}', -lm]
 
 # A .h file may be C or C++: it passes if either compiler accepts it.
 c-header:

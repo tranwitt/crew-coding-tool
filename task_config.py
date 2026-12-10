@@ -13,6 +13,8 @@ STAGES = {
                'required': {'filename', 'create_format', 'feedback'}},
     'edit': {'allowed': {'filename', 'file_content', 'edit_format', 'feedback', 'plan', 'created_files'},
              'required': {'filename', 'file_content', 'edit_format', 'feedback'}},
+    'tests': {'allowed': {'filename', 'create_format', 'feedback', 'sources', 'diff', 'plan'},
+              'required': {'filename', 'create_format', 'feedback'}},
     'explain': {'allowed': {'outcome', 'diff', 'tests'}, 'required': {'outcome', 'diff'}},
     'analyze': {'allowed': {'listing', 'file_contents', 'omitted'}, 'required': {'file_contents'}},
 }

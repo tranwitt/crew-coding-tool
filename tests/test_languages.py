@@ -199,6 +199,14 @@ def test_a_missing_vendor_header_makes_the_edit_unchecked_not_refused(project):
     assert result['check'] == 'unchecked: a header it includes is not available here'
 
 
+@needs_cc
+def test_a_missing_source_include_is_an_error_not_a_missing_header(project):
+    root, _, tools = project
+    result = tools['create_project_file'].run(filename='src/extra.c',
+                                              content='#include "../nowhere/motor.c"\nint x(void) { return 1; }\n')
+    assert result.startswith('ERROR: SyntaxError'), result
+
+
 def test_without_a_compiler_the_edit_is_written_and_marked_unchecked(project, monkeypatch):
     hide_compilers(monkeypatch)
     root, _, tools = project

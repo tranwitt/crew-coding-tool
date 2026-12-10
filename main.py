@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 
 EXAMPLES = """  python main.py --repo ~/projects/sample-python-project -m "Fix error handling" --allow-tests
   python main.py --repo ~/projects/sample-python-project --analyze -m "Explain the project structure"
+  python main.py --repo ~/projects/c-sample -m "Clamp the speed to 5500" --allow-tests --write-tests
   python main.py --repo ~/projects/sample-python-project --allowed-paths src/ --read-only-paths src/generated/ -m "Update the parser"
   python main.py --repo ~/projects/sample-python-project --list-runs
   python main.py --repo ~/projects/sample-python-project --undo
@@ -70,7 +71,12 @@ OPTIONS
   --repo PATH         Target project directory; required for runs and undo.
   -m, --message TEXT  The request; quote messages with spaces.
   --analyze           Read-only analysis run; see RUN TYPES.
-  --allow-tests       Run pytest before and after edits (trusted repositories only).
+  --allow-tests       Run the project's tests before and after edits (trusted
+                      repositories only): pytest, and tests/test_*.c / .cpp files,
+                      each built and run on its own (exit code 0 = pass).
+  --write-tests       With --allow-tests: after the edits, write one unit test for
+                      them (tests/test_<file>.<ext>, kept and undoable), check that
+                      it fails on the code before the run and passes after.
   --repair-rounds N   After failing tests, let the crew fix the files it changed
                       and rerun pytest, up to N times (default 1; 0 disables).
   --no-explain        Skip the explanation stage of an edit run (one model call).
@@ -119,6 +125,8 @@ def build_parser():
     add('--read-only-paths', help='Comma-separated project-relative files/directories that can be read but never edited')
     add('--backup-dir', help='Backup directory (default: standalone agent backups/; must be outside target project)')
     add('--allow-tests', action='store_true', help='Allow pytest execution (only in trusted/sandboxed environments)')
+    add('--write-tests', action='store_true',
+        help='With --allow-tests: write a unit test for the changes and check it fails before and passes after')
     add('--repair-rounds', type=int, default=1,
         help='With --allow-tests: rounds of fixing the changed files after failing tests (default 1; 0 disables)')
     add('--no-explain', action='store_true', help='Skip the explanation stage after an edit run')
@@ -216,6 +224,8 @@ def main():
         parser.error('--edit-retries must be between 0 and 5')
     if not 0 <= args.repair_rounds <= 3:
         parser.error('--repair-rounds must be between 0 and 3')
+    if args.write_tests and (args.analyze or not args.allow_tests):
+        parser.error('--write-tests needs --allow-tests (the test is run) and an edit run')
     if args.max_inline_chars < 1000:
         parser.error('--max-inline-chars must be at least 1000')
     if args.help_guide:
@@ -297,7 +307,7 @@ def main():
         print(f'Project: {cfg.root}\nBackups: {cfg.backup_root}\n'
               f'Run type: {"analysis (read-only)" if args.analyze else "edit"}\n'
               f'Coding model: {settings["coding"]["model"]}\nReasoning model: {settings["reasoning"]["model"]}\n'
-              f'Pytest enabled: {args.allow_tests}\n')
+              f'Tests enabled: {args.allow_tests}\nWrite tests: {args.write_tests}\n')
         runner = CrewRunner(agents=agents, text_agents=text_agents,
                             tool_modes=resolve_tool_modes(specs, stage_agents, args.tool_mode, probe),
                             Crew=Crew, Task=Task, Process=Process)
@@ -312,7 +322,8 @@ def main():
                 pytest_tool=tool_lookup['run_pytest'], repair_rounds=args.repair_rounds,
                 edits_in_run=edits_in_run, max_files=args.max_edit_files,
                 allow_tests=args.allow_tests, max_inline_chars=args.max_inline_chars,
-                extra_attempts=args.edit_retries, explain=not args.no_explain))
+                extra_attempts=args.edit_retries, explain=not args.no_explain,
+                write_tests=args.write_tests))
         print('\n=== VERIFIED EXECUTION STATUS ===')
         print(json.dumps({k: v for k, v in status.items() if k not in ('usage', 'report')}, indent=2))
         if not args.analyze:
@@ -333,7 +344,8 @@ def main():
             'Reasoning model': settings['reasoning']['model'],
             'Coding API': settings['coding']['api_used'],
             'Reasoning API': settings['reasoning']['api_used'],
-            'Pytest enabled': args.allow_tests,
+            'Tests enabled': args.allow_tests,
+            'Write tests': args.write_tests,
             'Tool mode': args.tool_mode,
             'Agents config': agents_path,
             'Tasks config': tasks_path,

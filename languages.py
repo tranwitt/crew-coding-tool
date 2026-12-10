@@ -29,6 +29,7 @@ class Language:
     fences: tuple[str, ...]
     checks: tuple[tuple[str, ...], ...] | str  # 'python', or commands to try
     outline: str
+    test: tuple[str, ...] | str | None = None  # 'pytest', a build command, or None
 
 
 def _load(path: Path) -> dict[str, Language]:
@@ -57,7 +58,14 @@ def _load(path: Path) -> dict[str, Language]:
         if outline not in OUTLINES:
             raise ValueError(f'{path.name}: {name}.outline must be one of {", ".join(OUTLINES)}')
         fences = tuple(str(f).lower() for f in entry.get('fences') or ())
-        languages[str(name)] = Language(str(name), extensions, fences, checks, outline)
+        test = entry.get('test')
+        if isinstance(test, list) and test and all(isinstance(part, str) for part in test):
+            if not any('{source}' in part for part in test) or not any('{binary}' in part for part in test):
+                raise ValueError(f'{path.name}: {name}.test must contain {{source}} and {{binary}}')
+            test = tuple(test)
+        elif test not in (None, 'pytest'):
+            raise ValueError(f'{path.name}: {name}.test must be "pytest" or a build command')
+        languages[str(name)] = Language(str(name), extensions, fences, checks, outline, test)
     if not languages:
         raise ValueError(f'{path.name}: no languages configured')
     return languages
@@ -99,6 +107,8 @@ def is_python(path) -> bool:
 # --------------------------------------------------------------------------
 
 _MISSING_INCLUDE = re.compile(r"fatal error: .*(No such file or directory|file not found)", re.I)
+# A missing .c/.cpp include is the project's own source at a wrong path, not an SDK header.
+_MISSING_SOURCE = re.compile(r"fatal error: '?[^\s:']+\.(?:c|cc|cpp|cxx)'?:? (?:No such file|file not found)", re.I)
 
 
 def _program(spec: str) -> str | None:
@@ -169,7 +179,8 @@ def check_source(path, text: str, *, original: str | None = None, root=None) -> 
     if verdict == 'none':
         programs = ', '.join(sorted({c[0] for c in language.checks}))
         return f'unchecked: no compiler for {language.name} found ({programs})'
-    if _MISSING_INCLUDE.search(output) and all(
+    missing = _MISSING_INCLUDE.search(output)
+    if missing and not _MISSING_SOURCE.search(output) and all(
             _MISSING_INCLUDE.search(line) or 'error:' not in line for line in output.splitlines()):
         return 'unchecked: a header it includes is not available here'
     if original is not None and _compile(language, original, path, root)[0] == 'fail':

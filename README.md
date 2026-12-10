@@ -88,7 +88,7 @@ python main.py --repo "$HOME/projects/sample" --analyze --message "Explain how c
 | 0 | at least one change was written and journaled | a report was produced |
 | 1 | the run crashed | no report was produced, or the run crashed |
 | 2 | nothing was changed | (not used) |
-| 3 | changes were written, but pytest fails afterwards (`--allow-tests`) | (not used) |
+| 3 | changes were written, but tests fail afterwards (`--allow-tests`) | (not used) |
 
 The stages:
 
@@ -103,12 +103,15 @@ The stages:
 3. **Edit** (edit runs). One developer task per file, with the current file
    content, the plan and the files created earlier in the run. New and edited
    files together are limited by `--max-edit-files` (default 6).
-4. **Test and repair** (edit runs with `--allow-tests`). pytest runs on `tests/`
-   before the edits and again after them. If it fails afterwards, each file the
-   run changed or created gets a task with the end of the pytest output, and
-   pytest runs again. `--repair-rounds N` sets the number of rounds (default 1,
-   `0` disables). Files the run did not touch are never repaired.
-5. **Explain / analyse.** The explainer describes an edit run from the
+4. **Write a test** (edit runs with `--write-tests`). See [Generated tests](#generated-tests).
+5. **Test and repair** (edit runs with `--allow-tests`). The tests in `tests/`
+   (pytest, and C/C++ tests; see [Languages](#languages)) run before the edits
+   and again after them. If they fail afterwards, each file the run changed or
+   created gets a task with the end of the test output, and the tests run
+   again. `--repair-rounds N` sets the number of rounds (default 1, `0`
+   disables). Files the run did not touch, and tests the run wrote, are never
+   repaired.
+6. **Explain / analyse.** The explainer describes an edit run from the
    host-computed diff, per-file outcome and test results, or answers an analysis
    request from the selected files. `--no-explain` skips this stage for edit runs.
 
@@ -214,10 +217,35 @@ how the planner's listing outlines a file. Python, C (`.c`, `.h`) and C++
   shows it too. Review those diffs with extra care.
 - The listing shows top-level functions and `struct`/`class`/`enum`/`union`
   names for C and C++, found by pattern rather than by a parser.
-- `--allow-tests` still runs pytest only.
+- **Tests:** with `--allow-tests`, Python tests run with pytest. C and C++ tests
+  need no framework: each `tests/**/test_*.c` / `.cpp` file is built on its own
+  (`cc`/`c++ -g -O0`, project root on the include path) into a temporary
+  program, which is run; exit code 0 is a pass and a failed `assert()` a
+  failure. A test includes the source it tests, e.g. `#include "src/motor.c"`,
+  renaming that file's `main()` around the include if it has one.
 
 To add a language, add an entry; nothing else needs to change unless it needs
 its own outline style.
+
+## Generated tests
+
+`--write-tests` (needs `--allow-tests`) adds a stage after the edits: the
+developer writes one unit test, `tests/test_<file>.<ext>`, for the first changed
+source file whose language has tests, from the request, the run's diff and the
+changed files. It is created like any new file (syntax-checked, journaled, and
+removed by undo), and kept in the repository.
+
+The host then runs it twice:
+
+- on a temporary copy of the project **as it was before the run**. It should
+  fail there; if it passes, it does not detect the change, and the run log,
+  status (`generated_tests`) and explanation say so.
+- on the changed project, with the other tests. A failure goes to the repair
+  rounds, which may change the code but never the generated test.
+
+A generated test checks the model's reading of the request. It is a regression
+guard and a cross-check, not proof that the request was understood: review it
+like the code.
 
 ## Logs and backups
 
@@ -260,6 +288,7 @@ printed after each edit run.
 | `agent_tools.py` | Read, preview, patch, create and pytest tools |
 | `config.py` | Path rules for the target repository |
 | `languages.py` | Languages from `config/languages.yaml`: syntax checks and outlines |
+| `test_runner.py` | Build and run C/C++ tests; run a test on the project as it was before the run |
 | `undo.py` | Edit journal and undo |
 | `run_log.py` | Console capture and log files |
 
