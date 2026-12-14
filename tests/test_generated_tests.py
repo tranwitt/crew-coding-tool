@@ -9,7 +9,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-import test_runner
+import testkit
 from pipeline import run_edit_pipeline
 from test_pipeline import PipelineCase, TASKS
 from undo import undo_run
@@ -57,61 +57,61 @@ class RunnerTests(unittest.TestCase):
         for name in ('tests/test_a.c', 'tests/unit/test_b.cpp', 'tests/helper.c', 'tests/test_c.h',
                      'tests/test_d.py', 'src/test_e.c'):
             self.write(name, '')
-        self.assertEqual(test_runner.native_tests(self.root), ['tests/test_a.c', 'tests/unit/test_b.cpp'])
-        self.assertIsNone(test_runner.run_native_tests(self.root / 'src'))
+        self.assertEqual(testkit.native_tests(self.root), ['tests/test_a.c', 'tests/unit/test_b.cpp'])
+        self.assertIsNone(testkit.run_native_tests(self.root / 'src'))
 
     @needs_cc
     def test_pass_fail_and_build_error_map_to_pytest_exit_codes(self):
         self.write('tests/test_pass.c', c_test((100, 100), (9000, 6000))[5:-3])
-        code, text = test_runner.run_native_tests(self.root)
+        code, text = testkit.run_native_tests(self.root)
         self.assertEqual(code, 0, text)
         self.assertIn('PASSED tests/test_pass.c', text)
 
         self.write('tests/test_fail.c', c_test((9000, 5500))[5:-3])
-        code, text = test_runner.run_native_tests(self.root)
+        code, text = testkit.run_native_tests(self.root)
         self.assertEqual(code, 1)
         self.assertIn('FAILED tests/test_fail.c', text)
         self.assertIn('motor_speed(&m) == 5500', text)  # the assert message reaches the model
         self.assertNotIn(str(self.root), text)            # paths are project-relative
 
         self.write('tests/test_build.c', 'int missing(void);\nint main(void) { return missing(); }\n')
-        code, text = test_runner.run_native_tests(self.root)
+        code, text = testkit.run_native_tests(self.root)
         self.assertEqual(code, 2)
         self.assertIn('BUILD ERROR tests/test_build.c', text)
         self.assertIn('undefined reference', text)  # a link error: compiling alone would not catch it
         self.assertIn('1 passed, 1 failed, 1 did not build', text)
-        self.assertEqual(test_runner.build_test(self.root, 'tests/test_build.c')[0], 'build')
-        self.assertEqual(test_runner.build_test(self.root, 'tests/test_pass.c'), ('pass', ''))
+        self.assertEqual(testkit.build_test(self.root, 'tests/test_build.c')[0], 'build')
+        self.assertEqual(testkit.build_test(self.root, 'tests/test_pass.c'), ('pass', ''))
 
     def test_without_a_compiler_nothing_is_run(self):
         self.write('tests/test_pass.c', 'int main(void) { return 0; }\n')
         with unittest.mock.patch('languages.shutil.which', return_value=None):
-            code, text = test_runner.run_native_tests(self.root)
+            code, text = testkit.run_native_tests(self.root)
         self.assertIsNone(code)
         self.assertIn('NOT RUN tests/test_pass.c', text)
 
     def test_results_are_combined_with_pytest(self):
         native = (1, 'Exit code: 1\nFAILED tests/test_a.c')
-        self.assertEqual(test_runner.combine((5, 'Exit code: 5\nno tests ran'), native), native)
-        self.assertEqual(test_runner.combine((None, 'ERROR: Test target does not exist: tests'), native), native)
-        self.assertEqual(test_runner.combine((0, 'ok'), native)[0], 1)
-        self.assertEqual(test_runner.combine((2, 'import error'), (0, 'ok'))[0], 2)
-        self.assertEqual(test_runner.combine((0, 'ok'), None), (0, 'ok'))
+        self.assertEqual(testkit.combine((5, 'Exit code: 5\nno tests ran'), native), native)
+        self.assertEqual(testkit.combine((None, 'ERROR: Test target does not exist: tests'), native), native)
+        self.assertEqual(testkit.combine((0, 'ok'), native)[0], 1)
+        self.assertEqual(testkit.combine((2, 'import error'), (0, 'ok'))[0], 2)
+        self.assertEqual(testkit.combine((0, 'ok'), None), (0, 'ok'))
 
     def test_generated_test_names(self):
         taken = {'tests/test_motor.c'}
-        self.assertEqual(test_runner.test_path_for('src/motor.c', taken.__contains__), 'tests/test_motor_2.c')
-        self.assertEqual(test_runner.test_path_for('src/pid.hpp', taken.__contains__), 'tests/test_pid.cpp')
-        self.assertEqual(test_runner.test_path_for('app.py', taken.__contains__), 'tests/test_app.py')
-        self.assertIsNone(test_runner.test_path_for('src/motor.h', taken.__contains__))
+        self.assertEqual(testkit.generated_test_path('src/motor.c', taken.__contains__), 'tests/test_motor_2.c')
+        self.assertEqual(testkit.generated_test_path('src/pid.hpp', taken.__contains__), 'tests/test_pid.cpp')
+        self.assertEqual(testkit.generated_test_path('app.py', taken.__contains__), 'tests/test_app.py')
+        self.assertIsNone(testkit.generated_test_path('src/motor.h', taken.__contains__))
 
     def test_instructions_name_the_source_and_the_main_rename(self):
-        text = test_runner.test_instructions('tests/test_motor.c', ['src/motor.c'])
+        text = testkit.generated_test_instructions('tests/test_motor.c', ['src/motor.c'])
         self.assertIn('#include "src/motor.c"', text)
         self.assertIn('#define main original_main', text)
         self.assertIn('<assert.h>', text)
-        self.assertIn('<cassert>', test_runner.test_instructions('tests/test_pid.cpp', ['src/pid.cpp']))
-        self.assertIn('from pkg.util import', test_runner.test_instructions('tests/test_util.py', ['pkg/util.py']))
+        self.assertIn('<cassert>', testkit.generated_test_instructions('tests/test_pid.cpp', ['src/pid.cpp']))
+        self.assertIn('from pkg.util import', testkit.generated_test_instructions('tests/test_util.py', ['pkg/util.py']))
 
 
 class GeneratedCTests(PipelineCase):

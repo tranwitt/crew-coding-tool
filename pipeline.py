@@ -16,7 +16,7 @@ import re
 from pathlib import Path
 
 import languages
-import test_runner
+import testkit
 from edit_protocol import (EditError, create_instructions, format_instructions, parse_edits,
                            parse_new_file, resolve_edit)
 from task_config import require_stages
@@ -374,12 +374,12 @@ def _pytest(pytest_tool):
 
 
 def run_tests(pytest_tool, cfg=None):
-    """Run the project's tests/: pytest through the tool, and C/C++ tests (see test_runner).
+    """Run the project's tests/: pytest through the tool, and C/C++ tests (see testkit.py).
 
     Returns (exit_code or None, summary text) with pytest's exit codes.
     """
-    code, output = test_runner.combine(_pytest(pytest_tool),
-                                       test_runner.run_native_tests(cfg.root) if cfg is not None else None)
+    code, output = testkit.combine(_pytest(pytest_tool),
+                                       testkit.run_native_tests(cfg.root) if cfg is not None else None)
     match = re.match(r'Exit code: (-?\d+|None)\n', output)
     if not match or code is None:
         return None, output[:TEST_OUTPUT_CHARS]
@@ -449,11 +449,11 @@ def write_tests_stage(runner, tasks, cfg, request, plan_context, *, create_tool,
     written = [name for name in files_written(edits)
                if not (name.startswith('tests/') and languages.for_path(name) is not None)
                and not whitespace_only(cfg, edits, name)]
-    target = next((name for name in written if test_runner.test_path_for(name, lambda _: False)), None)
+    target = next((name for name in written if testkit.generated_test_path(name, lambda _: False)), None)
     if target is None:
         print('CREWAI TESTS: no code change in a language with tests; none written', flush=True)
         return []
-    filename = test_runner.test_path_for(target, lambda name: (cfg.root / name).exists())
+    filename = testkit.generated_test_path(target, lambda name: (cfg.root / name).exists())
     language = languages.for_path(filename)
     sources = [name for name in written if languages.for_path(name) is language]
     shown, budget = [], max_inline_chars
@@ -470,15 +470,15 @@ def write_tests_stage(runner, tasks, cfg, request, plan_context, *, create_tool,
     report = create_file(
         runner, tasks, cfg, request, filename, plan_context, [], create_tool=create_tool,
         edits_in_run=edits_in_run, extra_attempts=extra_attempts, stage_name='tests',
-        create_format=test_runner.test_instructions(filename, sources) + '\n' + create_instructions(filename),
+        create_format=testkit.generated_test_instructions(filename, sources) + '\n' + create_instructions(filename),
         values={'sources': '\n'.join(shown) or '(not available)',
                 'diff': run_diffs(cfg, edits)[:max_inline_chars] or '(no diff)'})
     result = {'file': filename, 'tests': target, 'created': report['complete'],
               'before': 'not run', 'after': 'not run', 'errors': report['errors']}
     if report['complete']:
         try:
-            with test_runner.original_project(cfg, edits_in_run(), keep={filename}) as copy:
-                code, output = test_runner.run_test_file(copy, filename)
+            with testkit.original_project(cfg, edits_in_run(), keep={filename}) as copy:
+                code, output = testkit.run_test_file(copy, filename)
         except OSError as exc:
             code, output = None, f'ERROR: copying the project failed: {exc}'
         result['before'] = _verdict(code)
@@ -569,7 +569,7 @@ def run_edit_pipeline(*, cfg, request, runner, tasks, patch_tool, edits_in_run, 
         status['tests_passed'] = None if code is None or code == 5 else code == 0
         for test in status['generated_tests']:
             if test['created']:
-                test['after'] = _verdict(test_runner.run_test_file(cfg.root, test['file'])[0])
+                test['after'] = _verdict(testkit.run_test_file(cfg.root, test['file'])[0])
     elif testing:
         status['tests'] = 'not run (nothing was changed)'
 

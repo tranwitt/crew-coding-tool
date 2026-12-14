@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from crewai.tools import tool
 import languages
-import test_runner
+import testkit
 from config import Config
 from repo_context import (as_newline as _as, list_source_files,
                           text_and_newline as _text_and_newline)
@@ -134,9 +134,9 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
                     output.write(data)
                     output.flush()
                     os.fsync(output.fileno())
-                if test_runner.is_native_test(filename):
+                if testkit.is_native_test(filename):
                     # A C/C++ test must build into a program, not only compile.
-                    verdict, output_text = test_runner.build_test(cfg.root, filename)
+                    verdict, output_text = testkit.build_test(cfg.root, filename)
                     if verdict == 'build':
                         raise SyntaxError(f'{path.name} does not build into a test program:\n{output_text}')
                     if verdict == 'none' and not check:
@@ -201,7 +201,11 @@ def make_tools(cfg: Config, *, allow_tests: bool = False, on_event=None):
         if not target.exists():
             return f'ERROR: Test target does not exist: {test_path}'
         try:
-            result = subprocess.run([sys.executable, '-m', 'pytest', '-q', str(target)], cwd=cfg.root, capture_output=True, text=True, timeout=120, check=False)
+            # No bytecode or .pytest_cache in the project: a .pyc written by one run could
+            # be reused for a file edited within the same second, testing the old code.
+            result = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', str(target)],
+                                    cwd=cfg.root, capture_output=True, text=True, timeout=120, check=False,
+                                    env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
             return f'Exit code: {result.returncode}\n{(result.stdout + result.stderr)[-16000:]}'
         except (OSError, subprocess.TimeoutExpired) as exc:
             return f'ERROR: {exc}'
